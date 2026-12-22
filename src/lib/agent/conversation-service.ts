@@ -268,6 +268,7 @@ export async function processCustomerMessage(params: {
     return { state: initialConv.state, messages: [] };
   }
 
+  const initialSlots = (initialConv.slots ?? {}) as PolicySlots;
   const intent = await understand(text, {
     conversationId: initialConv.id,
     knownPii: {
@@ -277,6 +278,7 @@ export async function processCustomerMessage(params: {
     },
     db: prisma,
     now,
+    expectingField: initialSlots.expectingField,
   });
 
   const tmsApiKey = await resolveTmsKeyForShipment(

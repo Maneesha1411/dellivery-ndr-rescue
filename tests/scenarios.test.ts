@@ -1483,4 +1483,118 @@ describe("automated end-to-end conversation scenarios", () => {
     expect(remRes).toEqual({ remindersSent: 0, handedOff: 0 });
     expect(sentMessages).toHaveLength(0);
   });
+
+  it("25. Step-by-step address change in Hindi (context-aware slot filling)", async () => {
+    await runScenario({
+      name: "Step-by-step address Hindi",
+      ndr: {
+        reasonCode: "ADDRESS_ISSUE",
+        brand: "Plum",
+        paymentMode: "COD",
+        preferredLanguage: "hi",
+        city: "Lucknow",
+      },
+      turns: [
+        {
+          customer: "मेरा address बदलना है",
+          expectState: "COLLECTING",
+          expectTemplate: "ask_line1",
+          expectLang: "hi",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "Flat 14, Gomti Nagar",
+          expectState: "COLLECTING",
+          expectTemplate: "ask_landmark",
+          expectLang: "hi",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "Indira Park",
+          expectState: "COLLECTING",
+          expectTemplate: "ask_pincode",
+          expectLang: "hi",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "226010",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_address",
+          expectLang: "hi",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "हाँ सही है",
+          expectState: "DONE",
+          expectTemplate: "done_address",
+          expectLang: "hi",
+          expectTmsWrite: {
+            action: "address",
+            payloadMatch: {
+              line1: "Flat 14, Gomti Nagar",
+              landmark: "Indira Park",
+              pincode: "226010",
+            },
+          },
+        },
+      ],
+    });
+  });
+
+  it("26. Step-by-step address change in English (context-aware slot filling)", async () => {
+    await runScenario({
+      name: "Step-by-step address English",
+      ndr: {
+        reasonCode: "ADDRESS_ISSUE",
+        brand: "Wakefit",
+        paymentMode: "COD",
+        preferredLanguage: "en",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer: "My address changed",
+          expectState: "COLLECTING",
+          expectTemplate: "ask_line1",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "Door No 7, Linking Road",
+          expectState: "COLLECTING",
+          expectTemplate: "ask_landmark",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "National College",
+          expectState: "COLLECTING",
+          expectTemplate: "ask_pincode",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "400050",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_address",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "Yes",
+          expectState: "DONE",
+          expectTemplate: "done_address",
+          expectLang: "en",
+          expectTmsWrite: {
+            action: "address",
+            payloadMatch: {
+              line1: "Door No 7, Linking Road",
+              landmark: "National College",
+              pincode: "400050",
+            },
+          },
+        },
+      ],
+    });
+  });
 });

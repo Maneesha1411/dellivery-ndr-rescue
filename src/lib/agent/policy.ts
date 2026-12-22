@@ -321,6 +321,31 @@ export function step(
     };
   }
 
+  // Context-aware slot filling when expecting a specific address part
+  const QUESTION_REGEX =
+    /\?|\b(?:what|when|why|how|where|who|which|can you|will you|kya|kab|kaun|kaise|kahan)\b|क्या|कब|कौन|कैसे|कहाँ|என்ன|எப்போது|யார்|எப்படி/i;
+  if (
+    conversation.state === "COLLECTING" &&
+    (intent.type === "unclear" || intent.type === "off_topic") &&
+    (slots.expectingField === "line1" ||
+      slots.expectingField === "landmark" ||
+      slots.expectingField === "pincode") &&
+    context?.rawText
+  ) {
+    const raw = context.rawText.trim();
+    if (raw.length > 0 && !QUESTION_REGEX.test(raw)) {
+      const mergedAddr: PolicyAddressSlots = { ...(slots.address ?? {}) };
+      if (slots.expectingField === "line1") {
+        mergedAddr.line1 = raw;
+      } else if (slots.expectingField === "landmark") {
+        mergedAddr.landmark = raw;
+      } else if (slots.expectingField === "pincode") {
+        mergedAddr.pincode = raw.match(/\b\d{5,7}\b/)?.[0] ?? raw;
+      }
+      return continueAddressFlow(lang, shipment, slots, mergedAddr, context);
+    }
+  }
+
   // Rule 5: Off-topic -> steer back to delivery in one line
   if (intent.type === "off_topic") {
     return {
@@ -787,6 +812,11 @@ export function step(
       };
     }
 
+    const hasParsedField = Boolean(
+      intent.address?.line1 ||
+        intent.address?.landmark ||
+        intent.address?.pincode,
+    );
     const mergedAddr: PolicyAddressSlots = {
       ...(slots.address ?? {}),
       ...(intent.address?.line1 ? { line1: intent.address.line1 } : {}),
@@ -795,6 +825,26 @@ export function step(
         : {}),
       ...(intent.address?.pincode ? { pincode: intent.address.pincode } : {}),
     };
+
+    if (
+      !hasParsedField &&
+      conversation.state === "COLLECTING" &&
+      (slots.expectingField === "line1" ||
+        slots.expectingField === "landmark" ||
+        slots.expectingField === "pincode") &&
+      context?.rawText
+    ) {
+      const raw = context.rawText.trim();
+      if (raw.length > 0 && !QUESTION_REGEX.test(raw)) {
+        if (slots.expectingField === "line1") {
+          mergedAddr.line1 = raw;
+        } else if (slots.expectingField === "landmark") {
+          mergedAddr.landmark = raw;
+        } else if (slots.expectingField === "pincode") {
+          mergedAddr.pincode = raw.match(/\b\d{5,7}\b/)?.[0] ?? raw;
+        }
+      }
+    }
 
     return continueAddressFlow(lang, shipment, slots, mergedAddr, context);
   }
@@ -970,6 +1020,29 @@ function continueAddressFlow(
     }
   }
 
+  if (addr.line1 && (addr.line1.length > 120 || /\b\d{5,7}\b/.test(addr.line1))) {
+    timelineEvents.push({
+      type: "ADDRESS_SANITY_REJECTED",
+      data: { line1Length: addr.line1.length, landmarkLength: 0 },
+    });
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction:
+          slots.date && slots.slot ? "address_and_reattempt" : "address",
+        address: undefined,
+        expectingField: undefined,
+        unclearCount: 0,
+      },
+      replies: [
+        renderTemplate("address_retry", lang, { brand: shipment.brand }),
+      ],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
   if (!addr.line1) {
     return {
       newState: "COLLECTING",
@@ -982,6 +1055,35 @@ function continueAddressFlow(
         unclearCount: 0,
       },
       replies: [renderTemplate("ask_line1", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
+  if (
+    addr.landmark &&
+    (addr.landmark.length > 60 || /\b\d{5,7}\b/.test(addr.landmark))
+  ) {
+    timelineEvents.push({
+      type: "ADDRESS_SANITY_REJECTED",
+      data: {
+        line1Length: addr.line1.length,
+        landmarkLength: addr.landmark.length,
+      },
+    });
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction:
+          slots.date && slots.slot ? "address_and_reattempt" : "address",
+        address: undefined,
+        expectingField: undefined,
+        unclearCount: 0,
+      },
+      replies: [
+        renderTemplate("address_retry", lang, { brand: shipment.brand }),
+      ],
       outboxActions: [],
       timelineEvents,
     };

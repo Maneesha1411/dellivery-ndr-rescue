@@ -56,6 +56,7 @@ export interface UnderstandOptions {
   now?: Date;
   fetchFn?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
+  expectingField?: "slot" | "line1" | "landmark" | "pincode";
 }
 
 const WEEKDAY_OR_DATE_REGEX =
@@ -153,6 +154,12 @@ const ADDRESS_INTRO_REGEX =
 
 const ADDRESS_SIGNAL_REGEX =
   /\b(?:address|flat|house|plot|sector|lane|colony|apartments|landmark|pincode|pin|near|ke paas)\b|पता|पिनकोड|के पास|முகவரி|பின்கோடு|அருகில்/i;
+
+const ADDRESS_CHANGE_REQUEST_PATTERNS = [
+  /\b(?:change|changed|update|updated|wrong|correct)\b.*\baddress\b|\baddress\b.*\b(?:change|changed|update|updated|wrong|galat|badalna|badal)\b/i,
+  /पता\s*(?:बदलना|बदल|गलत|सही)/,
+  /(?:முகவரி|address)\s*(?:மாற்ற|தவறு|சரி)/i,
+];
 
 const ACTUAL_ADDRESS_REGEX =
   /\b(?:flat|house|plot|h\.?\s*no|door|room|apt|apartment|bldg|building|floor|block|sector|phase|lane|road|rd|street|st|cross|main|nagar|colony|vihar|enclave|extension|park|tower|[A-Z]-\d{1,4})\b|\b\d{1,4}\s*,/i;
@@ -276,6 +283,9 @@ export function understandWithRules(text: string): {
       intent: hasFields ? { type: "address", address } : { type: "address" },
       needsLlm: false,
     };
+  }
+  if (ADDRESS_CHANGE_REQUEST_PATTERNS.some((re) => re.test(trimmed))) {
+    return { intent: { type: "address" }, needsLlm: false };
   }
 
   // 8. Reschedule day/slot words vs weekday/date needing LLM
@@ -550,6 +560,15 @@ export async function understand(
   const ruleResult = understandWithRules(text);
   if (!ruleResult.needsLlm) {
     return ruleResult.intent;
+  }
+
+  // Never send raw address parts to the LLM when expecting line1/landmark/pincode
+  if (
+    options.expectingField === "line1" ||
+    options.expectingField === "landmark" ||
+    options.expectingField === "pincode"
+  ) {
+    return { type: "unclear" };
   }
 
   const apiKey = options.geminiApiKey ?? process.env.GEMINI_API_KEY?.trim();
