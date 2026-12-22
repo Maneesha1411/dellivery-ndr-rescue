@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { formatTime } from "@/lib/format-time";
 
 export interface ChatMessage {
   id: string;
@@ -145,10 +146,7 @@ export default function ChatClient({
                   )}
                   <p>{msg.text}</p>
                   <div className="text-[10px] text-gray-500 text-right mt-1">
-                    {new Date(msg.createdAt).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
+                    {formatTime(msg.createdAt)}
                   </div>
                 </div>
               </div>

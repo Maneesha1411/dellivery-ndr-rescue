@@ -441,12 +441,13 @@ export function step(
         const nextValid = findNextValidIstDate(now, 1);
         const effectiveSlot = updatedSlot ?? "morning";
         return {
-          newState: "COLLECTING",
+          newState: "CONFIRMING",
           newSlots: {
             ...slots,
             pendingAction: "reattempt",
-            ...(updatedSlot ? { slot: updatedSlot } : {}),
-            date: undefined,
+            slot: effectiveSlot,
+            date: nextValid,
+            expectingField: undefined,
             unclearCount: 0,
           },
           replies: [
@@ -515,21 +516,24 @@ export function step(
       };
     }
 
-    // Only slot was given, no date yet
+    // Only slot was given, no date yet -> suggest next valid day and move to CONFIRMING
     const nextValid = findNextValidIstDate(now, 1);
+    const effectiveSlot = updatedSlot ?? "morning";
     return {
-      newState: "COLLECTING",
+      newState: "CONFIRMING",
       newSlots: {
         ...slots,
         pendingAction: "reattempt",
-        ...(updatedSlot ? { slot: updatedSlot } : {}),
+        date: nextValid,
+        slot: effectiveSlot,
+        expectingField: undefined,
         unclearCount: 0,
       },
       replies: [
         renderTemplate("invalid_date", lang, {
           brand: shipment.brand,
           date: nextValid,
-          slot: formatSlot(updatedSlot ?? "morning", lang),
+          slot: formatSlot(effectiveSlot, lang),
         }),
       ],
       outboxActions: [],

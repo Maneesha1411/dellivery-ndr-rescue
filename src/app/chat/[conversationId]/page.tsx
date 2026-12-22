@@ -4,6 +4,8 @@ import {
   Noto_Sans_Tamil,
 } from "next/font/google";
 import { notFound } from "next/navigation";
+import { connection } from "next/server";
+import { Suspense } from "react";
 import { prisma } from "@/lib/db/prisma";
 import ChatClient from "./ChatClient";
 
@@ -22,13 +24,12 @@ const notoTamil = Noto_Sans_Tamil({
   weight: ["400", "500", "600"],
 });
 
-export const dynamic = "force-dynamic";
-
-export default async function CustomerChatPage({
+async function ChatLoader({
   params,
 }: {
   params: Promise<{ conversationId: string }>;
 }) {
+  await connection();
   const { conversationId } = await params;
 
   const conv = await prisma.conversation.findUnique({
@@ -54,27 +55,45 @@ export default async function CustomerChatPage({
     notFound();
   }
 
+  return (
+    <ChatClient
+      conversationId={conv.id}
+      initialData={{
+        id: conv.id,
+        state: conv.state,
+        mode: conv.mode,
+        language: conv.language,
+        shipment: conv.shipment,
+        messages: conv.messages.map((m) => ({
+          id: m.id,
+          direction: m.direction,
+          author: m.author,
+          text: m.text,
+          createdAt: m.createdAt.toISOString(),
+        })),
+      }}
+    />
+  );
+}
+
+export default function CustomerChatPage({
+  params,
+}: {
+  params: Promise<{ conversationId: string }>;
+}) {
   const fontClasses = `${notoSans.className} ${notoDevanagari.className} ${notoTamil.className}`;
 
   return (
     <div className={fontClasses}>
-      <ChatClient
-        conversationId={conv.id}
-        initialData={{
-          id: conv.id,
-          state: conv.state,
-          mode: conv.mode,
-          language: conv.language,
-          shipment: conv.shipment,
-          messages: conv.messages.map((m) => ({
-            id: m.id,
-            direction: m.direction,
-            author: m.author,
-            text: m.text,
-            createdAt: m.createdAt.toISOString(),
-          })),
-        }}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#efeae2] flex items-center justify-center text-sm text-gray-600">
+            Loading chat...
+          </div>
+        }
+      >
+        <ChatLoader params={params} />
+      </Suspense>
     </div>
   );
 }

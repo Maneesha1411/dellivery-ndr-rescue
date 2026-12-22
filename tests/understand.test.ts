@@ -368,5 +368,32 @@ describe("understand LLM fallback, masking, retries, and logging", () => {
     expect(understandWithRules("kya bakwaas hai yeh").intent).toEqual({
       type: "abuse",
     });
+
+    // Landmark stops at comma/full stop/newline/pincode and uses last pincode candidate
+    expect(
+      understandWithRules(
+        "Address galat hai. Flat 12, MG Road, near SBI ATM, pincode 41102, please call before coming",
+      ).intent,
+    ).toEqual({
+      type: "address",
+      address: {
+        line1: "Flat 12, MG Road",
+        landmark: "SBI ATM",
+        pincode: "41102",
+      },
+    });
+
+    expect(
+      understandWithRules(
+        "Flat 12, MG Road, near SBI ATM, pin 41102 sorry 411021",
+      ).intent,
+    ).toEqual({
+      type: "address",
+      address: {
+        line1: "Flat 12, MG Road",
+        landmark: "SBI ATM",
+        pincode: "411021",
+      },
+    });
   });
 });

@@ -162,8 +162,8 @@ function parseAddress(text: string): {
   landmark?: string;
   pincode?: string;
 } | null {
-  const pincodeMatch = text.match(/\b(\d{5,7})\b/);
-  const pincode = pincodeMatch?.[1];
+  const pincodeMatches = text.match(/\b\d{5,7}\b/g);
+  const pincode = pincodeMatches?.[pincodeMatches.length - 1];
 
   const hasAddressSignal = ADDRESS_SIGNAL_REGEX.test(text);
   // Handle short pincode-only correction messages like "Sorry, 411021 hai" or "மன்னிக்கவும், 641012"
@@ -176,7 +176,7 @@ function parseAddress(text: string): {
 
   let body = text.trim().replace(ADDRESS_INTRO_REGEX, "").trim();
 
-  // Strip trailing pincode clause like ", pincode 560038" / ", pin 411021" / ", பின்கோடு 600020" / ", 400021"
+  // Strip trailing pincode clause when at end of string
   body = body
     .replace(
       /[,\s]+(?:pincode|pin\s*code|pin|पिनकोड|பின்கோடு)?\s*:?\s*\d{5,7}\s*$/i,
@@ -188,20 +188,26 @@ function parseAddress(text: string): {
   let line1: string | undefined;
 
   const enLandmark = body.match(
-    /^(.*?)[,\s]+\b(?:near|landmark)\s+(.+)$/i,
+    /^(.*?)[,\s]+\b(?:near|landmark)\s+([^,.\r\n]+?)(?=[,.\r\n]|\s+(?:pincode|pin\s*code|pin|पिनकोड|பின்கோடு|\d{5,7})\b|$)/i,
   );
   const hiLandmark = body.match(
-    /^(.*?)[,\s]+([^,]+?)\s+(?:ke\s+paas|के\s+पास|அருகில்)\s*$/i,
+    /^(.*?)[,\s]+([^,.\r\n]+?)\s+(?:ke\s+paas|के\s+पास|அருகில்)(?=[,.\r\n\s]|$)/i,
   );
 
   if (enLandmark) {
     line1 = enLandmark[1]?.trim().replace(/,\s*$/, "");
-    landmark = enLandmark[2]?.trim().replace(/,\s*$/, "");
+    landmark = enLandmark[2]?.trim().replace(/[,.\s]+$/, "");
   } else if (hiLandmark) {
     line1 = hiLandmark[1]?.trim().replace(/,\s*$/, "");
-    landmark = hiLandmark[2]?.trim().replace(/,\s*$/, "");
+    landmark = hiLandmark[2]?.trim().replace(/[,.\s]+$/, "");
   } else if (body.length > 0 && ACTUAL_ADDRESS_REGEX.test(body)) {
-    line1 = body.replace(/,\s*$/, "");
+    line1 = body
+      .replace(
+        /[,\s]+(?:pincode|pin\s*code|pin|पिनकोड|பின்கோடு)?\s*:?\s*\d{5,7}.*$/i,
+        "",
+      )
+      .trim()
+      .replace(/,\s*$/, "");
   }
 
   if (line1 && !ACTUAL_ADDRESS_REGEX.test(line1)) {

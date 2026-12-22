@@ -140,28 +140,125 @@ describe("policy.step", () => {
     expect(confirming.replies[0]).toContain("Wed, 23 Dec");
     expect(confirming.replies[0]).toContain("evening");
 
-    // Sunday (dayOffset 5 from Tue 2026-12-22 = Sun 2026-12-27) -> invalid_date offering next valid day
+    // Sunday (dayOffset 5 from Tue 2026-12-22 = Sun 2026-12-27) -> CONFIRMING with suggested alternative
     const sundayRes = step(
       baseConv(),
       baseShipment(),
-      { type: "reschedule", dayOffset: 5, slot: "morning" },
+      { type: "reschedule", dayOffset: 5, slot: "evening" },
       TUESDAY_IST,
     );
-    expect(sundayRes.newState).toBe("COLLECTING");
-    expect(sundayRes.newSlots.slot).toBe("morning");
+    expect(sundayRes.newState).toBe("CONFIRMING");
+    expect(sundayRes.newSlots.pendingAction).toBe("reattempt");
+    expect(sundayRes.newSlots.date).toBe("2026-12-23");
+    expect(sundayRes.newSlots.slot).toBe("evening");
     expect(sundayRes.outboxActions).toEqual([]);
     expect(sundayRes.replies[0]).toContain("Wed, 23 Dec");
+    expect(sundayRes.replies[0]).toContain("evening");
 
-    // Beyond 3 days (dayOffset 6 Monday) -> invalid_date keeping slot
+    // -> "yes" books Wed 23 Dec evening
+    const acceptSuggestion = step(
+      baseConv({ state: sundayRes.newState, slots: sundayRes.newSlots }),
+      baseShipment(),
+      { type: "confirm_yes" },
+      TUESDAY_IST,
+    );
+    expect(acceptSuggestion.outboxActions).toEqual([
+      { action: "reattempt", payload: { date: "2026-12-23", slot: "evening" } },
+    ]);
+    expect(acceptSuggestion.pendingWrite?.templateKey).toBe("done_reattempt");
+
+    // -> "no" clears pending outcome and asks for another day
+    const declineSuggestion = step(
+      baseConv({ state: sundayRes.newState, slots: sundayRes.newSlots }),
+      baseShipment(),
+      { type: "confirm_no" },
+      TUESDAY_IST,
+    );
+    expect(declineSuggestion.newState).toBe("COLLECTING");
+    expect(declineSuggestion.newSlots.pendingAction).toBeUndefined();
+    expect(declineSuggestion.outboxActions).toEqual([]);
+
+    // -> "Thursday morning" replaces pending outcome and reads back Thursday
+    const overrideDay = step(
+      baseConv({ state: sundayRes.newState, slots: sundayRes.newSlots }),
+      baseShipment(),
+      { type: "reschedule", dayOffset: 2, slot: "morning" },
+      TUESDAY_IST,
+    );
+    expect(overrideDay.newState).toBe("CONFIRMING");
+    expect(overrideDay.newSlots.date).toBe("2026-12-24");
+    expect(overrideDay.newSlots.slot).toBe("morning");
+    expect(overrideDay.replies[0]).toContain("Thu, 24 Dec");
+
+    // Beyond 3 days (dayOffset 6 Monday) -> CONFIRMING with suggested alternative
     const outOfRange = step(
       baseConv(),
       baseShipment(),
       { type: "reschedule", dayOffset: 6, slot: "evening" },
       TUESDAY_IST,
     );
-    expect(outOfRange.newState).toBe("COLLECTING");
+    expect(outOfRange.newState).toBe("CONFIRMING");
+    expect(outOfRange.newSlots.date).toBe("2026-12-23");
     expect(outOfRange.newSlots.slot).toBe("evening");
     expect(outOfRange.outboxActions).toEqual([]);
+  });
+
+  it("Rule 6b: Sunday alternative flow works in Hinglish and Tamil", () => {
+    for (const lang of ["hinglish", "ta"] as const) {
+      const sundayRes = step(
+        baseConv({ language: lang }),
+        baseShipment(),
+        { type: "reschedule", dayOffset: 5, slot: "evening" },
+        TUESDAY_IST,
+      );
+      expect(sundayRes.newState).toBe("CONFIRMING");
+      expect(sundayRes.newSlots.date).toBe("2026-12-23");
+      expect(sundayRes.newSlots.slot).toBe("evening");
+
+      const yesRes = step(
+        baseConv({
+          language: lang,
+          state: sundayRes.newState,
+          slots: sundayRes.newSlots,
+        }),
+        baseShipment(),
+        { type: "confirm_yes" },
+        TUESDAY_IST,
+      );
+      expect(yesRes.outboxActions).toEqual([
+        {
+          action: "reattempt",
+          payload: { date: "2026-12-23", slot: "evening" },
+        },
+      ]);
+
+      const noRes = step(
+        baseConv({
+          language: lang,
+          state: sundayRes.newState,
+          slots: sundayRes.newSlots,
+        }),
+        baseShipment(),
+        { type: "confirm_no" },
+        TUESDAY_IST,
+      );
+      expect(noRes.newState).toBe("COLLECTING");
+      expect(noRes.newSlots.pendingAction).toBeUndefined();
+
+      const thursRes = step(
+        baseConv({
+          language: lang,
+          state: sundayRes.newState,
+          slots: sundayRes.newSlots,
+        }),
+        baseShipment(),
+        { type: "reschedule", dayOffset: 2, slot: "morning" },
+        TUESDAY_IST,
+      );
+      expect(thursRes.newState).toBe("CONFIRMING");
+      expect(thursRes.newSlots.date).toBe("2026-12-24");
+      expect(thursRes.newSlots.slot).toBe("morning");
+    }
   });
 
   it("Rule 7a: address merges pincode from second message after rejecting bad pincode", () => {
