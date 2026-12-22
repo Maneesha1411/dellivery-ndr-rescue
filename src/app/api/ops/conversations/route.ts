@@ -15,6 +15,8 @@ export async function GET(req: Request) {
   const language = url.searchParams.get("language") || undefined;
   const needsAttention = url.searchParams.get("needsAttention") === "true";
   const q = url.searchParams.get("q") || undefined;
+  const from = url.searchParams.get("from") || undefined;
+  const to = url.searchParams.get("to") || undefined;
 
   const data = await getOpsListData({
     status,
@@ -23,6 +25,8 @@ export async function GET(req: Request) {
     language,
     needsAttention,
     q,
+    from,
+    to,
   });
 
   return NextResponse.json(data);

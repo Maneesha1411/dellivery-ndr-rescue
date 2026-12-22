@@ -1,19 +1,6 @@
+import type { PrismaClient } from "@/generated/prisma/client";
 import { getBrandConfig } from "@/config/brands";
 import { prisma } from "@/lib/db/prisma";
-
-const REASON_LABELS: Record<string, string> = {
-  CUSTOMER_NOT_REACHABLE: "Customer not reachable",
-  ADDRESS_ISSUE: "Address issue",
-  COD_NOT_READY: "COD not ready",
-  CUSTOMER_REFUSED: "Customer refused",
-  FUTURE_DELIVERY_REQUESTED: "Future delivery requested",
-};
-
-export function formatReasonCode(code: string): string {
-  if (REASON_LABELS[code]) return REASON_LABELS[code];
-  const lower = code.toLowerCase().replaceAll("_", " ");
-  return lower.charAt(0).toUpperCase() + lower.slice(1);
-}
 
 export function maskPhoneLast4(phone: string): string {
   const digits = phone.replace(/\D/g, "");
@@ -21,13 +8,23 @@ export function maskPhoneLast4(phone: string): string {
   return `******${last4}`;
 }
 
-export function getIstDayStart(now = new Date()): Date {
-  const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
-  const d = new Date(istMs);
-  const utcMidnightIst =
-    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) -
-    5.5 * 60 * 60 * 1000;
-  return new Date(utcMidnightIst);
+/**
+ * Converts YYYY-MM-DD IST date bounds into [startUtc, endExclusiveUtc)
+ * using +05:30 IST day boundaries.
+ */
+export function istDateRangeToUtc(
+  from?: string,
+  to?: string,
+): { startUtc: Date | null; endExclusiveUtc: Date | null } {
+  const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+  const startUtc =
+    from && isoDateRe.test(from) ? new Date(`${from}T00:00:00+05:30`) : null;
+  let endExclusiveUtc: Date | null = null;
+  if (to && isoDateRe.test(to)) {
+    const toStart = new Date(`${to}T00:00:00+05:30`);
+    endExclusiveUtc = new Date(toStart.getTime() + 24 * 60 * 60 * 1000);
+  }
+  return { startUtc, endExclusiveUtc };
 }
 
 export interface OpsListFilters {
@@ -37,6 +34,8 @@ export interface OpsListFilters {
   language?: string;
   needsAttention?: boolean;
   q?: string;
+  from?: string;
+  to?: string;
 }
 
 export interface OpsListItem {
@@ -56,65 +55,210 @@ export interface OpsListItem {
 }
 
 export interface OpsMetrics {
+  ndrsReceived: number;
+  contacted: number;
+  replied: number;
+  resolved: number;
   rescuedCount: number;
-  contactedCount: number;
-  rescuedPct: number;
-  totalNdrs: number;
-  notContactedCount: number;
-  byOutcome: Record<string, number>;
-  llmCallsToday: number;
-  llmCostInrToday: number;
-  openingsLeftOver: number;
+  rescuedPctAll: number;
+  rescuedPctContacted: number;
+  rtoConfirmed: number;
+  handedToOps: number;
+  optedOut: number;
+  notContactedYet: number;
+  medianResolveMin: number | null;
+  llmCalls: number;
+  llmCostInr: number;
+  inrPerRescue: number | null;
   outboxPending: number;
   outboxFailed: number;
+  reattemptSuccessNote: string;
+}
+
+export interface RawSqlMetricsRow {
+  ndrs_received: number;
+  contacted: number;
+  replied: number;
+  resolved: number;
+  handed_to_ops: number;
+  opted_out: number;
+  not_contacted_yet: number;
+  median_resolve_min: number | null;
+  rescued_count: number;
+  rto_confirmed: number;
+  outbox_pending: number;
+  outbox_failed: number;
+  llm_calls: number;
+  llm_cost_inr: number;
+  inr_per_rescue: number | null;
+  rescued_pct_all: number;
+  rescued_pct_contacted: number;
+}
+
+export async function getOpsMetricsSql(
+  db: Pick<PrismaClient, "$queryRaw">,
+  filters: { brand?: string; from?: string; to?: string } = {},
+): Promise<OpsMetrics> {
+  const brand = filters.brand?.trim() || null;
+  const { startUtc, endExclusiveUtc } = istDateRangeToUtc(
+    filters.from,
+    filters.to,
+  );
+
+  const rows = await db.$queryRaw<RawSqlMetricsRow[]>`
+    WITH filtered_shipments AS (
+      SELECT awb
+      FROM "Shipment"
+      WHERE (${brand}::text IS NULL OR brand = ${brand})
+        AND (${startUtc}::timestamptz IS NULL OR "createdAt" >= ${startUtc})
+        AND (${endExclusiveUtc}::timestamptz IS NULL OR "createdAt" < ${endExclusiveUtc})
+    ),
+    conv_stats AS (
+      SELECT
+        COUNT(*) FILTER (WHERE c."openedAt" IS NOT NULL)::int AS contacted,
+        COUNT(*) FILTER (WHERE c."lastCustomerAt" IS NOT NULL)::int AS replied,
+        COUNT(*) FILTER (WHERE c."state" = 'HANDED_TO_OPS')::int AS handed_to_ops,
+        COUNT(*) FILTER (WHERE c."state" = 'OPTED_OUT')::int AS opted_out,
+        COUNT(*) FILTER (WHERE c."state" = 'INIT' AND c."mode" = 'AGENT')::int AS not_contacted_yet
+      FROM "Conversation" c
+      INNER JOIN filtered_shipments fs ON fs.awb = c.awb
+    ),
+    first_outcome AS (
+      SELECT
+        o.awb,
+        MIN(COALESCE(o."doneAt", o."updatedAt")) AS first_done_at
+      FROM "OutboxAction" o
+      INNER JOIN filtered_shipments fs ON fs.awb = o.awb
+      WHERE o.status = 'DONE'
+        AND o.action IN ('reattempt', 'address', 'payment-mode', 'rto')
+      GROUP BY o.awb
+    ),
+    resolve_times AS (
+      SELECT
+        EXTRACT(EPOCH FROM (fo.first_done_at - MIN(c."openedAt"))) / 60.0 AS resolve_min
+      FROM first_outcome fo
+      INNER JOIN "Conversation" c ON c.awb = fo.awb
+      WHERE c."openedAt" IS NOT NULL
+      GROUP BY fo.awb, fo.first_done_at
+    ),
+    outbox_stats AS (
+      SELECT
+        COUNT(DISTINCT o.awb) FILTER (
+          WHERE o.status = 'DONE'
+            AND o.action IN ('reattempt', 'address', 'payment-mode', 'rto')
+        )::int AS rescued_count,
+        COUNT(DISTINCT o.awb) FILTER (
+          WHERE o.status = 'DONE' AND o.action = 'rto'
+        )::int AS rto_confirmed,
+        COUNT(*) FILTER (WHERE o.status = 'PENDING')::int AS outbox_pending,
+        COUNT(*) FILTER (WHERE o.status = 'FAILED')::int AS outbox_failed
+      FROM "OutboxAction" o
+      INNER JOIN filtered_shipments fs ON fs.awb = o.awb
+    ),
+    llm_stats AS (
+      SELECT
+        COUNT(*)::int AS llm_calls,
+        COALESCE(SUM(l."costInr"), 0)::double precision AS llm_cost_inr
+      FROM "LlmCall" l
+      INNER JOIN "Conversation" c ON c.id = l."conversationId"
+      INNER JOIN filtered_shipments fs ON fs.awb = c.awb
+    )
+    SELECT
+      (SELECT COUNT(*)::int FROM filtered_shipments) AS ndrs_received,
+      cs.contacted,
+      cs.replied,
+      os.rescued_count AS resolved,
+      cs.handed_to_ops,
+      cs.opted_out,
+      cs.not_contacted_yet,
+      (
+        SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY resolve_min)
+        FROM resolve_times
+      ) AS median_resolve_min,
+      os.rescued_count,
+      os.rto_confirmed,
+      os.outbox_pending,
+      os.outbox_failed,
+      ls.llm_calls,
+      ls.llm_cost_inr,
+      CASE
+        WHEN os.rescued_count > 0 THEN ls.llm_cost_inr / os.rescued_count
+        ELSE NULL
+      END AS inr_per_rescue,
+      CASE
+        WHEN (SELECT COUNT(*) FROM filtered_shipments) > 0
+          THEN ROUND((os.rescued_count::numeric / (SELECT COUNT(*) FROM filtered_shipments)) * 100, 1)::double precision
+        ELSE 0
+      END AS rescued_pct_all,
+      CASE
+        WHEN cs.contacted > 0
+          THEN ROUND((os.rescued_count::numeric / cs.contacted) * 100, 1)::double precision
+        ELSE 0
+      END AS rescued_pct_contacted
+    FROM conv_stats cs, outbox_stats os, llm_stats ls;
+  `;
+
+  const row = rows[0];
+  if (!row) {
+    return {
+      ndrsReceived: 0,
+      contacted: 0,
+      replied: 0,
+      resolved: 0,
+      rescuedCount: 0,
+      rescuedPctAll: 0,
+      rescuedPctContacted: 0,
+      rtoConfirmed: 0,
+      handedToOps: 0,
+      optedOut: 0,
+      notContactedYet: 0,
+      medianResolveMin: null,
+      llmCalls: 0,
+      llmCostInr: 0,
+      inrPerRescue: null,
+      outboxPending: 0,
+      outboxFailed: 0,
+      reattemptSuccessNote: "n/a - needs delivery outcome from TMS",
+    };
+  }
+
+  return {
+    ndrsReceived: Number(row.ndrs_received),
+    contacted: Number(row.contacted),
+    replied: Number(row.replied),
+    resolved: Number(row.resolved),
+    rescuedCount: Number(row.rescued_count),
+    rescuedPctAll: Number(row.rescued_pct_all),
+    rescuedPctContacted: Number(row.rescued_pct_contacted),
+    rtoConfirmed: Number(row.rto_confirmed),
+    handedToOps: Number(row.handed_to_ops),
+    optedOut: Number(row.opted_out),
+    notContactedYet: Number(row.not_contacted_yet),
+    medianResolveMin:
+      row.median_resolve_min !== null ? Number(row.median_resolve_min) : null,
+    llmCalls: Number(row.llm_calls),
+    llmCostInr: Number(row.llm_cost_inr),
+    inrPerRescue:
+      row.inr_per_rescue !== null ? Number(row.inr_per_rescue) : null,
+    outboxPending: Number(row.outbox_pending),
+    outboxFailed: Number(row.outbox_failed),
+    reattemptSuccessNote: "n/a - needs delivery outcome from TMS",
+  };
 }
 
 export async function getOpsListData(filters: OpsListFilters = {}) {
   const now = new Date();
   const staleCutoff = new Date(now.getTime() - 30 * 60_000);
-  const istDayStart = getIstDayStart(now);
+  const { startUtc, endExclusiveUtc } = istDateRangeToUtc(
+    filters.from,
+    filters.to,
+  );
 
-  const [
-    totalNdrs,
-    contactedCount,
-    notContactedCount,
-    inProgressCount,
-    rescuedAwbs,
-    openingsLeftOver,
-    outboxPending,
-    outboxFailed,
-    outcomeGroups,
-    llmTodayAgg,
-    rawConvs,
-    distinctBrands,
-    distinctReasons,
-  ] = await Promise.all([
-    prisma.shipment.count(),
-    prisma.conversation.count({ where: { openedAt: { not: null } } }),
-    prisma.conversation.count({ where: { state: "INIT", mode: "AGENT" } }),
-    prisma.conversation.count({
-      where: { outcome: null, openedAt: { not: null } },
-    }),
-    prisma.outboxAction.findMany({
-      where: {
-        status: "DONE",
-        action: { in: ["reattempt", "address", "payment-mode", "rto"] },
-      },
-      distinct: ["awb"],
-      select: { awb: true },
-    }),
-    prisma.conversation.count({ where: { state: "INIT", mode: "AGENT" } }),
-    prisma.outboxAction.count({ where: { status: "PENDING" } }),
-    prisma.outboxAction.count({ where: { status: "FAILED" } }),
-    prisma.conversation.groupBy({
-      by: ["outcome"],
-      where: { outcome: { not: null } },
-      _count: { _all: true },
-    }),
-    prisma.llmCall.aggregate({
-      where: { createdAt: { gte: istDayStart } },
-      _count: { _all: true },
-      _sum: { costInr: true },
+  const [metrics, rawConvs, distinctBrands, distinctReasons] = await Promise.all([
+    getOpsMetricsSql(prisma, {
+      brand: filters.brand,
+      from: filters.from,
+      to: filters.to,
     }),
     prisma.conversation.findMany({
       where: {
@@ -123,11 +267,19 @@ export async function getOpsListData(filters: OpsListFilters = {}) {
         ...(filters.q
           ? { awb: { contains: filters.q.trim(), mode: "insensitive" } }
           : {}),
-        ...(filters.brand || filters.reason
+        ...(filters.brand || filters.reason || startUtc || endExclusiveUtc
           ? {
               shipment: {
                 ...(filters.brand ? { brand: filters.brand } : {}),
                 ...(filters.reason ? { reasonCode: filters.reason } : {}),
+                ...(startUtc || endExclusiveUtc
+                  ? {
+                      createdAt: {
+                        ...(startUtc ? { gte: startUtc } : {}),
+                        ...(endExclusiveUtc ? { lt: endExclusiveUtc } : {}),
+                      },
+                    }
+                  : {}),
               },
             }
           : {}),
@@ -174,22 +326,6 @@ export async function getOpsListData(filters: OpsListFilters = {}) {
     }),
   ]);
 
-  const byOutcome: Record<string, number> = {
-    "In progress": inProgressCount,
-    "Not contacted yet": notContactedCount,
-  };
-  for (const g of outcomeGroups) {
-    if (g.outcome) {
-      byOutcome[g.outcome] = g._count._all;
-    }
-  }
-
-  const rescuedCount = rescuedAwbs.length;
-  const rescuedPct =
-    contactedCount > 0
-      ? Number(((rescuedCount / contactedCount) * 100).toFixed(1))
-      : 0;
-
   const items: OpsListItem[] = rawConvs
     .map((c) => {
       const reasons: OpsListItem["needsYouReasons"] = [];
@@ -223,20 +359,6 @@ export async function getOpsListData(filters: OpsListFilters = {}) {
     .filter((item) =>
       filters.needsAttention ? item.needsYouReasons.length > 0 : true,
     );
-
-  const metrics: OpsMetrics = {
-    rescuedCount,
-    contactedCount,
-    rescuedPct,
-    totalNdrs,
-    notContactedCount,
-    byOutcome,
-    llmCallsToday: llmTodayAgg._count._all,
-    llmCostInrToday: Number(llmTodayAgg._sum.costInr ?? 0),
-    openingsLeftOver,
-    outboxPending,
-    outboxFailed,
-  };
 
   return {
     items,

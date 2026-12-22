@@ -11,7 +11,11 @@ import {
   verifyOpsSessionToken,
 } from "@/lib/ops/auth";
 import { formatReasonCode } from "@/lib/ops/format";
-import { maskPhoneLast4 } from "@/lib/ops/queries";
+import {
+  getOpsMetricsSql,
+  istDateRangeToUtc,
+  maskPhoneLast4,
+} from "@/lib/ops/queries";
 
 const mockConvRecord = {
   id: "conv_optout_1",
@@ -254,5 +258,88 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
       "prepaid",
       "rto",
     ]);
+  });
+
+  it("computes IST day boundaries and SQL metrics including median and zero-rescue safety", async () => {
+    const range = istDateRangeToUtc("2026-12-22", "2026-12-22");
+    expect(range.startUtc?.toISOString()).toBe("2026-12-21T18:30:00.000Z");
+    expect(range.endExclusiveUtc?.toISOString()).toBe(
+      "2026-12-22T18:30:00.000Z",
+    );
+
+    let capturedSql = "";
+    const fakeDbZeroRescues = {
+      $queryRaw: vi.fn(async (strings: TemplateStringsArray) => {
+        capturedSql = strings.join("?");
+        return [
+          {
+            ndrs_received: 10,
+            contacted: 4,
+            replied: 2,
+            resolved: 0,
+            handed_to_ops: 1,
+            opted_out: 1,
+            not_contacted_yet: 6,
+            median_resolve_min: null,
+            rescued_count: 0,
+            rto_confirmed: 0,
+            outbox_pending: 1,
+            outbox_failed: 0,
+            llm_calls: 5,
+            llm_cost_inr: 0.25,
+            inr_per_rescue: null,
+            rescued_pct_all: 0,
+            rescued_pct_contacted: 0,
+          },
+        ];
+      }),
+    };
+
+    const zeroMetrics = await getOpsMetricsSql(
+      fakeDbZeroRescues as never,
+      { brand: "Wakefit", from: "2026-12-22", to: "2026-12-22" },
+    );
+    expect(capturedSql).toContain("PERCENTILE_CONT(0.5)");
+    expect(capturedSql).toContain("COUNT(DISTINCT o.awb)");
+    expect(capturedSql).toContain('MIN(COALESCE(o."doneAt", o."updatedAt"))');
+    expect(capturedSql).toContain("CASE");
+    expect(zeroMetrics.inrPerRescue).toBeNull();
+    expect(zeroMetrics.rescuedPctAll).toBe(0);
+    expect(zeroMetrics.rescuedPctContacted).toBe(0);
+    expect(zeroMetrics.reattemptSuccessNote).toBe(
+      "n/a - needs delivery outcome from TMS",
+    );
+
+    const fakeDbWithRescues = {
+      $queryRaw: vi.fn(async () => [
+        {
+          ndrs_received: 20,
+          contacted: 10,
+          replied: 8,
+          resolved: 5,
+          handed_to_ops: 1,
+          opted_out: 1,
+          not_contacted_yet: 10,
+          median_resolve_min: 14.5,
+          rescued_count: 5,
+          rto_confirmed: 1,
+          outbox_pending: 0,
+          outbox_failed: 0,
+          llm_calls: 10,
+          llm_cost_inr: 0.5,
+          inr_per_rescue: 0.1,
+          rescued_pct_all: 25,
+          rescued_pct_contacted: 50,
+        },
+      ]),
+    };
+
+    const metrics = await getOpsMetricsSql(fakeDbWithRescues as never);
+    expect(metrics.ndrsReceived).toBe(20);
+    expect(metrics.rescuedCount).toBe(5);
+    expect(metrics.rescuedPctAll).toBe(25);
+    expect(metrics.rescuedPctContacted).toBe(50);
+    expect(metrics.medianResolveMin).toBe(14.5);
+    expect(metrics.inrPerRescue).toBe(0.1);
   });
 });

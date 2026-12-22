@@ -68,6 +68,8 @@ export default function OpsListClient({
   const [language, setLanguage] = useState("");
   const [needsAttention, setNeedsAttention] = useState(false);
   const [q, setQ] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [tabHidden, setTabHidden] = useState(false);
 
@@ -80,6 +82,8 @@ export default function OpsListClient({
       if (language) params.set("language", language);
       if (needsAttention) params.set("needsAttention", "true");
       if (q.trim()) params.set("q", q.trim());
+      if (fromDate) params.set("from", fromDate);
+      if (toDate) params.set("to", toDate);
 
       const res = await fetch(`/api/ops/conversations?${params.toString()}`, {
         cache: "no-store",
@@ -98,7 +102,7 @@ export default function OpsListClient({
     } finally {
       setRefreshing(false);
     }
-  }, [status, reason, brand, language, needsAttention, q, router]);
+  }, [status, reason, brand, language, needsAttention, q, fromDate, toDate, router]);
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
@@ -175,62 +179,94 @@ export default function OpsListClient({
       </header>
 
       <main className="max-w-[1400px] mx-auto px-5 py-4 space-y-4">
-        {/* Metrics strip */}
-        <section className="grid grid-cols-2 md:grid-cols-5 gap-3">
-          <div className="bg-white border border-slate-200 rounded p-3">
-            <div className="text-[11px] text-slate-500 uppercase font-medium">
-              Rescued
+        {/* Metrics bar (SQL-computed, filtered by Brand & IST Date Range) */}
+        <section className="bg-white border border-slate-200 rounded p-3">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+            <div>
+              <div className="text-[11px] text-slate-500 uppercase font-medium">
+                Funnel (NDRs → Resolved)
+              </div>
+              <div className="font-semibold text-sm mt-0.5">
+                {metrics.ndrsReceived} NDRs · {metrics.contacted} contacted ·{" "}
+                {metrics.replied} replied · {metrics.resolved} resolved
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Not contacted yet (INIT): {metrics.notContactedYet}
+              </div>
             </div>
-            <div className="text-sm font-semibold mt-0.5">
-              Rescued {metrics.rescuedCount} of {metrics.contactedCount}{" "}
-              contacted ({metrics.rescuedPct}%)
+
+            <div>
+              <div className="text-[11px] text-slate-500 uppercase font-medium">
+                Rescued
+              </div>
+              <div className="font-semibold text-sm mt-0.5">
+                {metrics.rescuedCount} ({metrics.rescuedPctAll}% of all NDRs ·{" "}
+                {metrics.rescuedPctContacted}% of contacted)
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Target: RTO &lt; 24% (from 31%)
+              </div>
             </div>
-            <div className="text-[11px] text-slate-500 mt-1">
-              Total NDRs: {metrics.totalNdrs} · Not contacted yet:{" "}
-              {metrics.notContactedCount}
+
+            <div>
+              <div className="text-[11px] text-slate-500 uppercase font-medium">
+                Re-attempt Success
+              </div>
+              <div className="font-medium text-xs text-slate-700 mt-1">
+                {metrics.reattemptSuccessNote}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Target: &gt; 70%
+              </div>
             </div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded p-3">
-            <div className="text-[11px] text-slate-500 uppercase font-medium">
-              LLM Calls / Cost Today
-            </div>
-            <div className="text-lg font-semibold mt-0.5">
-              {metrics.llmCallsToday} · ₹{metrics.llmCostInrToday.toFixed(4)}
-            </div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded p-3">
-            <div className="text-[11px] text-slate-500 uppercase font-medium">
-              Openings Left Over
-            </div>
-            <div className="text-lg font-semibold mt-0.5">
-              {metrics.openingsLeftOver}
-            </div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded p-3">
-            <div className="text-[11px] text-slate-500 uppercase font-medium">
-              Outbox Pending / Failed
-            </div>
-            <div className="text-lg font-semibold mt-0.5">
-              <span>{metrics.outboxPending}</span>
-              <span className="text-slate-400 mx-1">/</span>
-              <span className={metrics.outboxFailed > 0 ? "text-red-700" : ""}>
-                {metrics.outboxFailed}
-              </span>
-            </div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded p-3">
-            <div className="text-[11px] text-slate-500 uppercase font-medium">
-              Outcomes
-            </div>
-            <div className="text-[11px] text-slate-700 mt-1 flex flex-wrap gap-1.5">
-              {Object.entries(metrics.byOutcome).map(([k, v]) => (
+
+            <div>
+              <div className="text-[11px] text-slate-500 uppercase font-medium">
+                RTO / Ops / Opt-out
+              </div>
+              <div className="font-semibold text-sm mt-0.5">
+                {metrics.rtoConfirmed} RTO · {metrics.handedToOps} ops ·{" "}
+                {metrics.optedOut} opt-out
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Outbox: {metrics.outboxPending} pending /{" "}
                 <span
-                  key={k}
-                  className="px-1.5 py-0.5 bg-slate-100 rounded border border-slate-200"
+                  className={
+                    metrics.outboxFailed > 0 ? "text-red-700 font-semibold" : ""
+                  }
                 >
-                  {k}: {v}
+                  {metrics.outboxFailed} failed
                 </span>
-              ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px] text-slate-500 uppercase font-medium">
+                Median Resolve Time
+              </div>
+              <div className="font-semibold text-sm mt-0.5">
+                {metrics.medianResolveMin !== null
+                  ? `${metrics.medianResolveMin.toFixed(1)} min`
+                  : "n/a"}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Target: &lt; 120 min (&lt; 2h)
+              </div>
+            </div>
+
+            <div>
+              <div className="text-[11px] text-slate-500 uppercase font-medium">
+                LLM Cost &amp; ₹ / Rescue
+              </div>
+              <div className="font-semibold text-sm mt-0.5">
+                {metrics.llmCalls} calls · ₹{metrics.llmCostInr.toFixed(4)}
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {metrics.inrPerRescue !== null
+                  ? `₹${metrics.inrPerRescue.toFixed(4)} / rescue`
+                  : "₹0.00 / rescue (0 rescues)"}{" "}
+                · Target: &lt; ₹10
+              </div>
             </div>
           </div>
         </section>
@@ -254,8 +290,30 @@ export default function OpsListClient({
             placeholder="Search AWB..."
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            className="border border-slate-300 rounded px-2.5 py-1.5 text-xs w-40"
+            className="border border-slate-300 rounded px-2.5 py-1.5 text-xs w-40 bg-white"
           />
+
+          <label className="flex items-center gap-1 text-slate-600">
+            <span>From (IST)</span>
+            <input
+              type="date"
+              aria-label="From date (IST)"
+              value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+            />
+          </label>
+
+          <label className="flex items-center gap-1 text-slate-600">
+            <span>To (IST)</span>
+            <input
+              type="date"
+              aria-label="To date (IST)"
+              value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+            />
+          </label>
 
           <select
             aria-label="Status filter"
