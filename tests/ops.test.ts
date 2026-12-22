@@ -1,0 +1,232 @@
+import { describe, expect, it, vi } from "vitest";
+import { handleTurn } from "@/lib/agent/handle-turn";
+import {
+  OPS_COOKIE_NAME,
+  checkLoginRateLimit,
+  createOpsSessionToken,
+  hashLoginIp,
+  recordLoginFailure,
+  verifyOpsCredentials,
+  verifyOpsSessionToken,
+} from "@/lib/ops/auth";
+import { formatReasonCode } from "@/lib/ops/format";
+import { maskPhoneLast4 } from "@/lib/ops/queries";
+
+const mockConvRecord = {
+  id: "conv_optout_1",
+  awb: "DLV_OPT_1",
+  state: "OPTED_OUT",
+  mode: "HUMAN",
+  shipment: {
+    awb: "DLV_OPT_1",
+    brand: "Wakefit",
+    city: "Mumbai",
+    status: "OPTED_OUT",
+    phoneHash: "optout_phone_hash",
+    tmsKeyRef: null,
+  },
+};
+
+vi.mock("@/lib/db/prisma", () => ({
+  prisma: {
+    $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+      fn({
+        $executeRaw: vi.fn(async () => 1),
+        $queryRaw: vi.fn(async () => [
+          {
+            tokens: 5,
+            last_refill_at: new Date(),
+            blocked_until: null,
+            db_now: new Date(),
+          },
+        ]),
+      }),
+    ),
+    $executeRaw: vi.fn(async () => 1),
+    conversation: {
+      findUnique: vi.fn(async ({ where }: { where: { id: string } }) =>
+        where.id === mockConvRecord.id ? mockConvRecord : null,
+      ),
+    },
+    optOut: {
+      findUnique: vi.fn(async () => ({ phoneHash: "optout_phone_hash" })),
+    },
+  },
+}));
+
+describe("ops console auth, masking, opt-out, and takeover", () => {
+  it("rejects wrong password and rate-limits repeated failures", () => {
+    expect(
+      verifyOpsCredentials("ops", "wrong-pass", "ops", "correct-pass"),
+    ).toBe(false);
+    expect(
+      verifyOpsCredentials("ops", "correct-pass", "ops", "correct-pass"),
+    ).toBe(true);
+
+    const key = hashLoginIp("127.0.0.1");
+    const t0 = 1_700_000_000_000;
+    for (let i = 0; i < 5; i++) {
+      expect(checkLoginRateLimit(key, t0 + i * 1000).allowed).toBe(true);
+      recordLoginFailure(key, t0 + i * 1000);
+    }
+    const blocked = checkLoginRateLimit(key, t0 + 6000);
+    expect(blocked.allowed).toBe(false);
+    expect(blocked.retryAfterSec).toBeGreaterThan(0);
+  });
+
+  it("validates httpOnly session tokens and rejects missing/tampered tokens", () => {
+    const secret = "test-secret-32-bytes-placeholder";
+    const now = 1_700_000_000_000;
+    const token = createOpsSessionToken("ops_lead", secret, now);
+
+    expect(verifyOpsSessionToken(token, secret, now + 1000)).toEqual({
+      username: "ops_lead",
+      exp: expect.any(Number),
+    });
+    expect(verifyOpsSessionToken(undefined, secret, now)).toBeNull();
+    expect(verifyOpsSessionToken(`${token}tampered`, secret, now)).toBeNull();
+    expect(
+      verifyOpsSessionToken(token, secret, now + 13 * 60 * 60 * 1000),
+    ).toBeNull();
+    expect(OPS_COOKIE_NAME).toBe("ops_session");
+  });
+
+  it("POST /api/ops/login rejects wrong password (401), sets 12h httpOnly lax cookie on success, and GET /api/ops/conversations rejects no session (401)", async () => {
+    process.env.OPS_USERNAME = "ops_admin";
+    process.env.OPS_PASSWORD = "secret-password";
+    process.env.ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+
+    const { POST: loginPost } = await import("@/app/api/ops/login/route");
+    const badRes = await loginPost(
+      new Request("http://localhost/api/ops/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "ops_admin", password: "wrong" }),
+      }),
+    );
+    expect(badRes.status).toBe(401);
+
+    const okRes = await loginPost(
+      new Request("http://localhost/api/ops/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "ops_admin",
+          password: "secret-password",
+        }),
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    const setCookie = okRes.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("ops_session=");
+    expect(setCookie.toLowerCase()).toContain("httponly");
+    expect(setCookie.toLowerCase()).toContain("samesite=lax");
+    expect(setCookie).toContain("Max-Age=43200");
+
+    const { GET: listGet } = await import("@/app/api/ops/conversations/route");
+    const unauthRes = await listGet(
+      new Request("http://localhost/api/ops/conversations"),
+    );
+    expect(unauthRes.status).toBe(401);
+  });
+
+  it("rejects OPS messages and manual actions on opted-out conversations/phones", async () => {
+    const secret = Buffer.alloc(32, 7).toString("base64");
+    process.env.ENCRYPTION_KEY = secret;
+    const token = createOpsSessionToken("ops_admin", secret);
+
+    const { POST: sendMsgPost } = await import(
+      "@/app/api/ops/conversations/[id]/messages/route"
+    );
+    const msgRes = await sendMsgPost(
+      new Request("http://localhost/api/ops/conversations/conv_optout_1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${OPS_COOKIE_NAME}=${token}`,
+        },
+        body: JSON.stringify({ text: "Hello?" }),
+      }),
+      { params: Promise.resolve({ id: "conv_optout_1" }) },
+    );
+    expect(msgRes.status).toBe(403);
+
+    const { POST: actionPost } = await import(
+      "@/app/api/ops/conversations/[id]/actions/route"
+    );
+    const actRes = await actionPost(
+      new Request("http://localhost/api/ops/conversations/conv_optout_1/actions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${OPS_COOKIE_NAME}=${token}`,
+        },
+        body: JSON.stringify({
+          action: "reattempt",
+          date: "2026-12-23",
+          slot: "morning",
+        }),
+      }),
+      { params: Promise.resolve({ id: "conv_optout_1" }) },
+    );
+    expect(actRes.status).toBe(403);
+  });
+
+  it("masks customer phone numbers to last 4 digits only and formats reason codes", () => {
+    expect(maskPhoneLast4("+91 98765 43210")).toBe("******3210");
+    expect(maskPhoneLast4("9876543210")).toBe("******3210");
+    expect(formatReasonCode("CUSTOMER_NOT_REACHABLE")).toBe(
+      "Customer not reachable",
+    );
+    expect(formatReasonCode("COD_NOT_READY")).toBe("COD not ready");
+  });
+
+  it("bot stays silent after ops takeover (mode HUMAN)", async () => {
+    const res = await handleTurn({
+      conversationId: "conv_ops_human",
+      conversation: {
+        state: "OPENED",
+        language: "en",
+        mode: "HUMAN",
+        slots: {},
+      },
+      shipment: {
+        awb: "DLV_OPS_1",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        status: "IN_CONVERSATION",
+        city: "Mumbai",
+      },
+      intent: { type: "reschedule", dayOffset: 1, slot: "morning" },
+      now: new Date("2026-12-22T06:00:00.000Z"),
+      tmsClient: {
+        checkPincode: vi.fn(),
+        getShipment: vi.fn(),
+        reattempt: vi.fn(),
+        updateAddress: vi.fn(),
+        setPaymentModePrepaid: vi.fn(),
+        markRto: vi.fn(),
+        optOut: vi.fn(),
+      },
+      db: {
+        async $transaction(fn) {
+          return fn({
+            conversation: { async update() {} },
+            timelineEvent: { async createMany() {} },
+            outboxAction: {
+              async create() {
+                throw new Error("should not enqueue in HUMAN mode");
+              },
+            },
+          });
+        },
+        outboxAction: { async update() {} },
+        timelineEvent: { async create() {} },
+        conversation: { async update() {} },
+      },
+    });
+
+    expect(res.replies).toEqual([]);
+    expect(res.outboxActions).toEqual([]);
+  });
+});
