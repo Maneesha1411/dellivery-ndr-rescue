@@ -39,6 +39,7 @@ export interface PolicySlots {
   rtoReason?: string;
   unclearCount?: number;
   expectingField?: "slot" | "line1" | "landmark" | "pincode";
+  askedNotOrderedCheck?: boolean;
 }
 
 export interface PolicyConversation {
@@ -378,6 +379,40 @@ export function step(
   // Rule 10: Confirmation handling
   if (intent.type === "confirm_yes" || intent.type === "confirm_no") {
     if (conversation.state !== "CONFIRMING") {
+      if (intent.type === "confirm_no" && slots.askedNotOrderedCheck) {
+        if (!isOutcomeAllowed("rto", effectiveAllowed, context)) {
+          return {
+            newState: "COLLECTING",
+            newSlots: { ...slots, unclearCount: 0 },
+            replies: [
+              renderTemplate("outcome_not_available", lang, {
+                brand: shipment.brand,
+                allowedOptions: formatAllowedOptions(effectiveAllowed, lang),
+              }),
+            ],
+            outboxActions: [],
+            timelineEvents: [
+              { type: "OUTCOME_NOT_AVAILABLE", data: { action: "rto" } },
+            ],
+          };
+        }
+        return {
+          newState: "CONFIRMING",
+          newSlots: {
+            ...slots,
+            pendingAction: "rto",
+            rtoReason: "CUSTOMER_NEVER_ORDERED",
+            askedNotOrderedCheck: false,
+            unclearCount: 0,
+          },
+          replies: [
+            renderTemplate("confirm_return", lang, { brand: shipment.brand }),
+          ],
+          outboxActions: [],
+          timelineEvents: [],
+        };
+      }
+
       return {
         newState: conversation.state === "OPENED" ? "COLLECTING" : conversation.state,
         newSlots: { ...slots, unclearCount: 0 },
@@ -928,6 +963,29 @@ export function step(
       };
     }
 
+    const explicitCancelOrReturn = context?.rawText
+      ? /\b(?:cancel|return)\b|वापस|रद्द|ரத்து|திருப்பி/i.test(context.rawText)
+      : false;
+    if (
+      intent.type === "not_ordered" &&
+      !slots.askedNotOrderedCheck &&
+      !explicitCancelOrReturn
+    ) {
+      return {
+        newState: "COLLECTING",
+        newSlots: {
+          ...slots,
+          askedNotOrderedCheck: true,
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("not_ordered_check", lang, { brand: shipment.brand }),
+        ],
+        outboxActions: [],
+        timelineEvents: [{ type: "NOT_ORDERED_CHECK_ASKED", data: {} }],
+      };
+    }
+
     const rtoReason =
       intent.type === "not_ordered"
         ? "CUSTOMER_NEVER_ORDERED"
@@ -938,6 +996,7 @@ export function step(
         ...slots,
         pendingAction: "rto",
         rtoReason,
+        askedNotOrderedCheck: false,
         unclearCount: 0,
       },
       replies: [renderTemplate("confirm_return", lang, { brand: shipment.brand })],

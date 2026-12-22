@@ -1720,4 +1720,82 @@ describe("automated end-to-end conversation scenarios", () => {
     expect(stepRes.newState).toBe("HANDED_TO_OPS");
     expect(stepRes.replies[0]).toContain("Mamaearth Care, care@mamaearth.example");
   });
+
+  it("31. Hinglish 'maine order nahi kiya' -> gentle family check once -> insists 'nahi' -> read-back return -> 'haan' -> rto write", async () => {
+    await runScenario({
+      name: "Not ordered Hinglish",
+      ndr: {
+        reasonCode: "CUSTOMER_REFUSED",
+        brand: "Wakefit",
+        paymentMode: "COD",
+        preferredLanguage: "hinglish",
+        city: "Delhi",
+      },
+      turns: [
+        {
+          customer: "maine order nahi kiya",
+          expectState: "COLLECTING",
+          expectTemplate: "not_ordered_check",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "nahi",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_return",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "haan",
+          expectState: "DONE",
+          expectTemplate: "done_return",
+          expectLang: "hinglish",
+          expectTmsWrite: {
+            action: "rto",
+            payloadMatch: { reason: "CUSTOMER_NEVER_ORDERED" },
+          },
+        },
+      ],
+    });
+  });
+
+  it("32. Tamil 'நான் ஆர்டர் செய்யவில்லை' -> gentle family check once -> insists repeat -> read-back return -> 'ஆம்' -> rto write", async () => {
+    await runScenario({
+      name: "Not ordered Tamil",
+      ndr: {
+        reasonCode: "CUSTOMER_REFUSED",
+        brand: "Plum",
+        paymentMode: "COD",
+        preferredLanguage: "ta",
+        city: "Chennai",
+      },
+      turns: [
+        {
+          customer: "நான் ஆர்டர் செய்யவில்லை",
+          expectState: "COLLECTING",
+          expectTemplate: "not_ordered_check",
+          expectLang: "ta",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "நான் ஆர்டர் செய்யவில்லை",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_return",
+          expectLang: "ta",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "ஆம்",
+          expectState: "DONE",
+          expectTemplate: "done_return",
+          expectLang: "ta",
+          expectTmsWrite: {
+            action: "rto",
+            payloadMatch: { reason: "CUSTOMER_NEVER_ORDERED" },
+          },
+        },
+      ],
+    });
+  });
 });

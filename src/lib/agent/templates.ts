@@ -50,6 +50,7 @@ export type TemplateKey =
   | "booking_status_prepaid"
   | "booking_status_rto"
   | "outcome_not_available"
+  | "not_ordered_check"
   | "unclear";
 
 export type TemplateVars = Partial<{
@@ -351,6 +352,13 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
       "Yeh option {brand} ke liye chat par available nahi hai. Kripya inmein se chunein: {allowedOptions}.",
     hi: "यह विकल्प {brand} के लिए चैट पर उपलब्ध नहीं है। कृपया इनमें से चुनें: {allowedOptions}।",
     ta: "{brand} ஆர்டருக்கு இந்த விருப்பம் அரட்டையில் கிடைக்காது. தயவுசெய்து இவற்றில் ஒன்றைத் தேர்ந்தெடுக்கவும்: {allowedOptions}.",
+  },
+  not_ordered_check: {
+    en: "Could someone in your family have ordered this {brand} parcel? Would you like to schedule a re-attempt, or shall we return it?",
+    hinglish:
+      "Kya aapke parivaar mein kisi ne yeh {brand} order mangwaya ho? Kya aap re-attempt chahenge, ya hum ise return mark kar dein?",
+    hi: "क्या आपके परिवार में किसी ने यह {brand} ऑर्डर मँगवाया हो? क्या आप दोबारा डिलीवरी चाहेंगे, या हम इसे वापस कर दें?",
+    ta: "உங்கள் குடும்பத்தில் யாரேனும் இந்த {brand} ஆர்டரைச் செய்திருக்கலாமா? மறு முயற்சி வேண்டுமா, அல்லது திருப்பி அனுப்பலாமா?",
   },
   unclear: {
     en: "Sorry, I did not catch that. Please let me know if you want a re-attempt (day and morning/afternoon/evening), an address update, online payment, or a return.",

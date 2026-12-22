@@ -7,7 +7,7 @@
 
 # Evaluation Report
 
-Generated: 2026-12-22T10:39:45.403Z
+Generated: 2026-12-22T10:44:16.777Z
 
 ### sample_conversations (300) (rules-only)
 

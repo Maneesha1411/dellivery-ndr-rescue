@@ -384,16 +384,26 @@ describe("policy.step", () => {
     ]);
   });
 
-  it("Rule 9: return / not_ordered enters CONFIRMING without arguing", () => {
-    const res = step(
+  it("Rule 9: not_ordered asks gentle family check once, then insisting enters CONFIRMING without arguing", () => {
+    const first = step(
       baseConv(),
       baseShipment(),
       { type: "not_ordered" },
       TUESDAY_IST,
     );
-    expect(res.newState).toBe("CONFIRMING");
-    expect(res.newSlots.pendingAction).toBe("rto");
-    expect(res.newSlots.rtoReason).toBe("CUSTOMER_NEVER_ORDERED");
+    expect(first.newState).toBe("COLLECTING");
+    expect(first.newSlots.askedNotOrderedCheck).toBe(true);
+    expect(first.outboxActions).toEqual([]);
+
+    const second = step(
+      baseConv({ state: first.newState, slots: first.newSlots }),
+      baseShipment(),
+      { type: "not_ordered" },
+      TUESDAY_IST,
+    );
+    expect(second.newState).toBe("CONFIRMING");
+    expect(second.newSlots.pendingAction).toBe("rto");
+    expect(second.newSlots.rtoReason).toBe("CUSTOMER_NEVER_ORDERED");
   });
 
   it("Rule 10: confirm_yes queues 1 action + DONE; confirm_no asks what to change; outside CONFIRMING uses ask_options", () => {
