@@ -25,21 +25,35 @@ function getOrCreatePool(): Pool {
   return pool;
 }
 
-export const pgPool: Pool = getOrCreatePool();
-
-function createPrismaClient(): PrismaClient {
-  const adapter = new PrismaPg(pgPool);
-  return new PrismaClient({ adapter });
+export function getPgPool(): Pool {
+  return getOrCreatePool();
 }
 
-export const prisma: PrismaClient =
-  globalForPrisma.prisma ?? createPrismaClient();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.prisma = prisma;
+export function getPrisma(): PrismaClient {
+  if (globalForPrisma.prisma) {
+    return globalForPrisma.prisma;
+  }
+  const adapter = new PrismaPg(getOrCreatePool());
+  const client = new PrismaClient({ adapter });
+  if (process.env.NODE_ENV !== "production") {
+    globalForPrisma.prisma = client;
+  }
+  return client;
 }
+
+export const prisma: PrismaClient = new Proxy({} as PrismaClient, {
+  get(_target, prop) {
+    const client = getPrisma();
+    const value = Reflect.get(client, prop, client);
+    return typeof value === "function" ? value.bind(client) : value;
+  },
+});
 
 export async function closeDb(): Promise<void> {
-  await prisma.$disconnect();
-  await pgPool.end();
+  if (globalForPrisma.prisma) {
+    await globalForPrisma.prisma.$disconnect();
+  }
+  if (globalForPrisma.pgPool) {
+    await globalForPrisma.pgPool.end();
+  }
 }
