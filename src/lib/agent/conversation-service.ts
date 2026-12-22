@@ -389,37 +389,57 @@ export async function processCustomerMessage(params: {
 
   const { result, enqueued, shipment, language, convId } = txOutcome;
 
-  if (!result.pendingWrite || enqueued.length === 0) {
+  if (enqueued.length === 0) {
     return {
       state: result.newState,
       messages: result.replies.map((replyText) => ({ text: replyText })),
     };
   }
 
-  // 3. Outside any transaction: execute outbox action against TMS
-  const primaryRecord = enqueued[0];
-  const outboxResult = await runOutboxAction(
-    {
-      outboxAction: prisma.outboxAction,
-      timelineEvent: prisma.timelineEvent as never,
-    },
-    tmsClient,
-    primaryRecord,
-    shipment.city,
-  );
+  // 3. Outside any transaction: run EVERY enqueued outbox action in order
+  let lastResponse = null;
+  let failedResult: { pending: boolean; action: string } | null = null;
 
+  for (const record of enqueued) {
+    const outboxResult = await runOutboxAction(
+      {
+        outboxAction: prisma.outboxAction,
+        timelineEvent: prisma.timelineEvent as never,
+      },
+      tmsClient,
+      record,
+      shipment.city,
+    );
+
+    if (outboxResult.ok) {
+      lastResponse = outboxResult.response;
+      continue;
+    }
+
+    failedResult = { pending: outboxResult.pending, action: record.action };
+    break;
+  }
+
+  if (!result.pendingWrite) {
+    return {
+      state: result.newState,
+      messages: result.replies.map((replyText) => ({ text: replyText })),
+    };
+  }
+
+  const primaryRecord = enqueued[enqueued.length - 1];
   let finalState: string = result.newState;
   let finalReply: string;
 
-  if (outboxResult.ok) {
+  if (!failedResult && lastResponse) {
     finalState = primaryRecord.action === "opt-out" ? "OPTED_OUT" : "DONE";
     finalReply = formatDoneMessage(
       primaryRecord,
-      outboxResult.response,
+      lastResponse,
       language,
       shipment.brand,
     );
-  } else if (outboxResult.pending) {
+  } else if (failedResult?.pending) {
     finalReply = renderTemplate("request_saved", language, {
       brand: shipment.brand,
     });
@@ -433,7 +453,7 @@ export async function processCustomerMessage(params: {
 
   // 4. Short final transaction: persist final state, shipment status, and reply message
   await prisma.$transaction(async (tx) => {
-    if (outboxResult.ok) {
+    if (!failedResult && lastResponse) {
       await tx.conversation.update({
         where: { id: convId },
         data: {
@@ -446,7 +466,7 @@ export async function processCustomerMessage(params: {
         where: { awb: shipment.awb },
         data: { status: primaryRecord.action === "rto" ? "RTO" : "RESOLVED" },
       });
-    } else if (!outboxResult.pending) {
+    } else if (failedResult && !failedResult.pending) {
       await tx.conversation.update({
         where: { id: convId },
         data: { state: "HANDED_TO_OPS" },
@@ -461,7 +481,7 @@ export async function processCustomerMessage(params: {
           type: "HANDED_TO_OPS",
           data: {
             reason: "TMS_VALIDATION_ERROR",
-            action: primaryRecord.action,
+            action: failedResult.action,
           },
         },
       });

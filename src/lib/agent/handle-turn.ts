@@ -129,89 +129,105 @@ export async function handleTurn(
     return records;
   });
 
-  if (!result.pendingWrite || enqueued.length === 0) {
+  if (enqueued.length === 0) {
     return result;
   }
 
-  const primaryRecord = enqueued[0];
-  const outboxResult = await runOutboxAction(
-    db,
-    tmsClient,
-    primaryRecord,
-    shipment.city ?? "",
-  );
+  // Run EVERY enqueued outbox action in order outside the transaction
+  let lastResponse = null;
+  for (const record of enqueued) {
+    const outboxResult = await runOutboxAction(
+      db,
+      tmsClient,
+      record,
+      shipment.city ?? "",
+    );
 
-  if (outboxResult.ok) {
-    const finalState = primaryRecord.action === "opt-out" ? "OPTED_OUT" : "DONE";
+    if (outboxResult.ok) {
+      lastResponse = outboxResult.response;
+      continue;
+    }
+
+    if (!result.pendingWrite) {
+      // Non-pendingWrite actions (e.g. opt-out) already sent their confirmation; leave PENDING for tick
+      return result;
+    }
+
+    if (outboxResult.pending) {
+      return {
+        ...result,
+        newState: result.newState,
+        replies: [
+          renderTemplate("request_saved", conversation.language, {
+            brand: shipment.brand,
+          }),
+        ],
+      };
+    }
+
     await db.conversation.update({
       where: { id: conversationId },
+      data: { state: "HANDED_TO_OPS" },
+    });
+    await db.timelineEvent.create({
       data: {
-        state: finalState,
-        resolvedAt: new Date(),
-        outcome: primaryRecord.action,
+        awb: shipment.awb,
+        type: "HANDED_TO_OPS",
+        data: {
+          reason: "TMS_VALIDATION_ERROR",
+          action: record.action,
+        },
       },
     });
 
     return {
-      ...result,
-      newState: finalState,
+      newState: "HANDED_TO_OPS",
+      newSlots: result.newSlots,
       replies: [
-        formatDoneMessage(
-          primaryRecord,
-          outboxResult.response,
-          conversation.language,
-          shipment.brand,
-        ),
-      ],
-    };
-  }
-
-  if (outboxResult.pending) {
-    return {
-      ...result,
-      newState: result.newState,
-      replies: [
-        renderTemplate("request_saved", conversation.language, {
+        renderTemplate("handoff_to_ops", conversation.language, {
           brand: shipment.brand,
+          opsContact,
         }),
       ],
+      outboxActions: result.outboxActions,
+      timelineEvents: [
+        ...result.timelineEvents,
+        {
+          type: "HANDED_TO_OPS",
+          data: {
+            reason: "TMS_VALIDATION_ERROR",
+            action: record.action,
+          },
+        },
+      ],
     };
   }
 
+  if (!result.pendingWrite || !lastResponse) {
+    return result;
+  }
+
+  const primaryRecord = enqueued[enqueued.length - 1];
+  const finalState = primaryRecord.action === "opt-out" ? "OPTED_OUT" : "DONE";
   await db.conversation.update({
     where: { id: conversationId },
-    data: { state: "HANDED_TO_OPS" },
-  });
-  await db.timelineEvent.create({
     data: {
-      awb: shipment.awb,
-      type: "HANDED_TO_OPS",
-      data: {
-        reason: "TMS_VALIDATION_ERROR",
-        action: primaryRecord.action,
-      },
+      state: finalState,
+      resolvedAt: new Date(),
+      outcome: primaryRecord.action,
     },
   });
 
   return {
-    newState: "HANDED_TO_OPS",
-    newSlots: result.newSlots,
+    ...result,
+    newState: finalState,
     replies: [
-      renderTemplate("handoff_to_ops", conversation.language, {
-        brand: shipment.brand,
-        opsContact,
-      }),
-    ],
-    outboxActions: result.outboxActions,
-    timelineEvents: [
-      ...result.timelineEvents,
-      {
-        type: "HANDED_TO_OPS",
-        data: {
-          reason: "TMS_VALIDATION_ERROR",
-          action: primaryRecord.action,
-        },
-      },
+      formatDoneMessage(
+        primaryRecord,
+        lastResponse,
+        conversation.language,
+        shipment.brand,
+      ),
     ],
   };
 }

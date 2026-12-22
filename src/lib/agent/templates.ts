@@ -28,6 +28,7 @@ export type TemplateKey =
   | "confirm_reattempt"
   | "done_reattempt"
   | "confirm_address"
+  | "confirm_address_and_reattempt"
   | "done_address"
   | "confirm_prepaid"
   | "done_prepaid"
@@ -41,6 +42,11 @@ export type TemplateKey =
   | "handoff_to_ops"
   | "request_saved"
   | "all_set"
+  | "booking_status"
+  | "booking_status_reattempt"
+  | "booking_status_address"
+  | "booking_status_prepaid"
+  | "booking_status_rto"
   | "unclear";
 
 export type TemplateVars = Partial<{
@@ -194,6 +200,13 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
     hi: "कृपया अपना नया पता पुष्टि करें ({brand}): {line1}, {landmark} के पास, {pincode}। पुष्टि के लिए हाँ या बदलने के लिए नहीं लिखें।",
     ta: "உங்கள் புதிய முகவரியை உறுதிப்படுத்தவும் ({brand}): {line1}, {landmark} அருகில், {pincode}. உறுதிப்படுத்த ஆம் அல்லது மாற்ற இல்லை என அனுப்பவும்.",
   },
+  confirm_address_and_reattempt: {
+    en: "Please confirm: update your {brand} delivery address to {line1}, near {landmark}, {pincode}, and re-attempt on {date} ({slot}). Reply Yes to confirm or No to change.",
+    hinglish:
+      "Confirm karein: aapka {brand} delivery address {line1}, {landmark} ke paas, {pincode} par update kiya jaaye aur re-attempt {date} ({slot}) ko ho? Haan ya Nahi likhein.",
+    hi: "कृपया पुष्टि करें: आपका {brand} डिलीवरी पता {line1}, {landmark} के पास, {pincode} पर अपडेट किया जाए और दोबारा डिलीवरी {date} ({slot}) को हो? हाँ या नहीं लिखें।",
+    ta: "உறுதிப்படுத்தவும்: உங்கள் {brand} டெலிவரி முகவரி {line1}, {landmark} அருகில், {pincode} என மாற்றி, {date} ({slot}) அன்று மறு முயற்சி செய்யலாமா? ஆம் அல்லது இல்லை என அனுப்பவும்.",
+  },
   done_address: {
     en: "Done! Your delivery address has been updated to {line1}, near {landmark}, {pincode}.",
     hinglish:
@@ -285,6 +298,41 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
       "Sab set hai! Aapka {brand} order update pehle hi confirm ho chuka hai.",
     hi: "सब तैयार है! आपके {brand} ऑर्डर का अपडेट पहले ही कन्फर्म हो चुका है।",
     ta: "எல்லாம் தயார்! உங்கள் {brand} ஆர்டர் விவரம் ஏற்கனவே உறுதிப்படுத்தப்பட்டுவிட்டது.",
+  },
+  booking_status: {
+    en: "Your {brand} order update is confirmed. Reply here if you need to change anything.",
+    hinglish:
+      "Aapka {brand} order update confirm ho chuka hai. Agar kuch badalna ho toh yahan reply karein.",
+    hi: "आपके {brand} ऑर्डर का अपडेट कन्फर्म हो चुका है। यदि कुछ बदलना हो तो यहाँ लिखें।",
+    ta: "உங்கள் {brand} ஆர்டர் விவரம் உறுதிப்படுத்தப்பட்டுள்ளது. மாற்றம் தேவைப்பட்டால் இங்கே பதில் அனுப்பவும்.",
+  },
+  booking_status_reattempt: {
+    en: "Your {brand} re-attempt is scheduled for {date} ({slot}). Reply here if you need to change anything.",
+    hinglish:
+      "Aapka {brand} re-attempt {date} ({slot}) ke liye schedule hai. Agar kuch badalna ho toh yahan reply karein.",
+    hi: "आपका {brand} ऑर्डर {date} ({slot}) के लिए शेड्यूल है। यदि कुछ बदलना हो तो यहाँ लिखें।",
+    ta: "உங்கள் {brand} மறு முயற்சி {date} ({slot}) அன்று பதிவு செய்யப்பட்டுள்ளது. மாற்றம் தேவைப்பட்டால் இங்கே பதில் அனுப்பவும்.",
+  },
+  booking_status_address: {
+    en: "Your {brand} delivery address is updated to {line1}, near {landmark}, {pincode}. Reply here if you need to change anything.",
+    hinglish:
+      "Aapka {brand} delivery address {line1}, {landmark} ke paas, {pincode} par update ho chuka hai. Agar kuch badalna ho toh yahan reply karein.",
+    hi: "आपका {brand} डिलीवरी पता {line1}, {landmark} के पास, {pincode} पर अपडेट हो चुका है। यदि कुछ बदलना हो तो यहाँ लिखें।",
+    ta: "உங்கள் {brand} டெலிவரி முகவரி {line1}, {landmark} அருகில், {pincode} என மாற்றப்பட்டுள்ளது. மாற்றம் தேவைப்பட்டால் இங்கே பதில் அனுப்பவும்.",
+  },
+  booking_status_prepaid: {
+    en: "Your {brand} order is switched to online payment (prepaid). Reply here if you need to change anything.",
+    hinglish:
+      "Aapka {brand} order prepaid par switch ho chuka hai. Agar kuch badalna ho toh yahan reply karein.",
+    hi: "आपका {brand} ऑर्डर प्रीपेड पर बदल दिया गया है। यदि कुछ बदलना हो तो यहाँ लिखें।",
+    ta: "உங்கள் {brand} ஆர்டர் ஆன்லைன் கட்டணத்திற்கு மாற்றப்பட்டுள்ளது. மாற்றம் தேவைப்பட்டால் இங்கே பதில் அனுப்பவும்.",
+  },
+  booking_status_rto: {
+    en: "Your {brand} order is marked for return. Reply here if you need to change anything.",
+    hinglish:
+      "Aapka {brand} order return ke liye mark ho chuka hai. Agar kuch badalna ho toh yahan reply karein.",
+    hi: "आपका {brand} ऑर्डर वापसी के लिए दर्ज हो चुका है। यदि कुछ बदलना हो तो यहाँ लिखें।",
+    ta: "உங்கள் {brand} ஆர்டர் திருப்பி அனுப்புவதற்காகப் பதிவாகியுள்ளது. மாற்றம் தேவைப்பட்டால் இங்கே பதில் அனுப்பவும்.",
   },
   unclear: {
     en: "Sorry, I did not catch that. Please let me know if you want a re-attempt (day and morning/afternoon/evening), an address update, online payment, or a return.",

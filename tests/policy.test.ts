@@ -203,8 +203,9 @@ describe("policy.step", () => {
     expect(outOfRange.outboxActions).toEqual([]);
   });
 
-  it("Rule 6b: Sunday alternative flow works in Hinglish and Tamil", () => {
-    for (const lang of ["hinglish", "ta"] as const) {
+  it.each(["hinglish", "ta"] as const)(
+    "Rule 6b (%s): Sunday alternative flow (yes / no / Thursday morning)",
+    (lang) => {
       const sundayRes = step(
         baseConv({ language: lang }),
         baseShipment(),
@@ -258,8 +259,8 @@ describe("policy.step", () => {
       expect(thursRes.newState).toBe("CONFIRMING");
       expect(thursRes.newSlots.date).toBe("2026-12-24");
       expect(thursRes.newSlots.slot).toBe("morning");
-    }
-  });
+    },
+  );
 
   it("Rule 7a: address merges pincode from second message after rejecting bad pincode", () => {
     const turn1 = step(
@@ -436,43 +437,85 @@ describe("policy.step", () => {
     expect(confirmed.outboxActions).toEqual([
       { action: "reattempt", payload: { date: "2026-12-23", slot: "morning" } },
     ]);
-
-    // After DONE -> STOP still opts out
-    const stopAfterDone = step(
-      baseConv({ state: "DONE" }),
-      baseShipment(),
-      { type: "opt_out" },
-      TUESDAY_IST,
-    );
-    expect(stopAfterDone.newState).toBe("OPTED_OUT");
-    expect(stopAfterDone.outboxActions).toEqual([
-      { action: "opt-out", payload: {} },
-    ]);
-
-    // After DONE -> "thanks" / "ok" replies all_set, no handoff, no TMS write
-    const thanksAfterDone = step(
-      baseConv({ state: "DONE" }),
-      baseShipment(),
-      { type: "unclear" },
-      TUESDAY_IST,
-      { rawText: "thanks" },
-    );
-    expect(thanksAfterDone.newState).toBe("DONE");
-    expect(thanksAfterDone.outboxActions).toEqual([]);
-    expect(thanksAfterDone.replies[0]).toContain("all set");
-
-    // After DONE -> asking for a different slot hands to ops (no second booking)
-    const postDone = step(
-      baseConv({ state: "DONE" }),
-      baseShipment(),
-      { type: "reschedule", dayOffset: 2, slot: "evening" },
-      TUESDAY_IST,
-      { opsContact: "ops@dellivery.in" },
-    );
-    expect(postDone.newState).toBe("HANDED_TO_OPS");
-    expect(postDone.outboxActions).toEqual([]);
-    expect(postDone.replies[0]).toContain("ops@dellivery.in");
   });
+
+  it.each([
+    { lang: "en" as const, greeting: "hlo", thanks: "thanks" },
+    { lang: "hinglish" as const, greeting: "namaste", thanks: "shukriya" },
+    { lang: "ta" as const, greeting: "வணக்கம்", thanks: "நன்றி" },
+  ])(
+    "Rule 10b ($lang): DONE handles greeting, 1st/2nd unclear, thanks, STOP, and reschedule",
+    ({ lang, greeting, thanks }) => {
+      const doneSlots = {
+        pendingAction: "reattempt" as const,
+        date: "2026-12-23",
+        slot: "evening" as const,
+      };
+
+      const greetRes = step(
+        baseConv({ state: "DONE", language: lang, slots: doneSlots }),
+        baseShipment({ brand: "Bewakoof" }),
+        { type: "unclear" },
+        TUESDAY_IST,
+        { rawText: greeting },
+      );
+      expect(greetRes.newState).toBe("DONE");
+      expect(greetRes.outboxActions).toEqual([]);
+      expect(greetRes.replies[0]).toContain("Bewakoof");
+
+      const firstUnclear = step(
+        baseConv({ state: "DONE", language: lang, slots: doneSlots }),
+        baseShipment({ brand: "Bewakoof" }),
+        { type: "unclear" },
+        TUESDAY_IST,
+        { rawText: "hmm?" },
+      );
+      expect(firstUnclear.newState).toBe("DONE");
+      expect(firstUnclear.replies[0]).toContain("Bewakoof");
+
+      const secondUnclear = step(
+        baseConv({
+          state: "DONE",
+          language: lang,
+          slots: firstUnclear.newSlots,
+        }),
+        baseShipment({ brand: "Bewakoof" }),
+        { type: "unclear" },
+        TUESDAY_IST,
+        { rawText: "???" },
+      );
+      expect(secondUnclear.newState).toBe("HANDED_TO_OPS");
+
+      const thanksRes = step(
+        baseConv({ state: "DONE", language: lang, slots: doneSlots }),
+        baseShipment({ brand: "Bewakoof" }),
+        { type: "unclear" },
+        TUESDAY_IST,
+        { rawText: thanks },
+      );
+      expect(thanksRes.newState).toBe("DONE");
+      expect(thanksRes.outboxActions).toEqual([]);
+
+      const stopRes = step(
+        baseConv({ state: "DONE", language: lang, slots: doneSlots }),
+        baseShipment({ brand: "Bewakoof" }),
+        { type: "opt_out" },
+        TUESDAY_IST,
+      );
+      expect(stopRes.newState).toBe("OPTED_OUT");
+      expect(stopRes.outboxActions).toEqual([{ action: "opt-out", payload: {} }]);
+
+      const changeRes = step(
+        baseConv({ state: "DONE", language: lang, slots: doneSlots }),
+        baseShipment({ brand: "Bewakoof" }),
+        { type: "reschedule", dayOffset: 2, slot: "morning" },
+        TUESDAY_IST,
+        { opsContact: "ops@dellivery.in" },
+      );
+      expect(changeRes.newState).toBe("HANDED_TO_OPS");
+      expect(changeRes.outboxActions).toEqual([]);
+    },
+  );
 
   it("Rule 11: two unclear messages in a row hand to ops politely", () => {
     const first = step(
@@ -495,16 +538,18 @@ describe("policy.step", () => {
     expect(second.replies[0]).toContain("ops@dellivery.in");
   });
 
-  it("Intent beats NDR reason code: ADDRESS_ISSUE customer asking for a new slot gets a reschedule", () => {
+  it("ADDRESS_ISSUE customer asking for a new slot remembers date/slot and asks for address first", () => {
     const res = step(
       baseConv(),
       baseShipment({ reasonCode: "ADDRESS_ISSUE" }),
       { type: "reschedule", dayOffset: 1, slot: "morning" },
       TUESDAY_IST,
     );
-    expect(res.newState).toBe("CONFIRMING");
-    expect(res.newSlots.pendingAction).toBe("reattempt");
-    expect(res.replies[0]).toContain("Wed, 23 Dec");
+    expect(res.newState).toBe("COLLECTING");
+    expect(res.newSlots.pendingAction).toBe("address_and_reattempt");
+    expect(res.newSlots.date).toBe("2026-12-23");
+    expect(res.newSlots.slot).toBe("morning");
+    expect(res.newSlots.expectingField).toBe("line1");
   });
 });
 

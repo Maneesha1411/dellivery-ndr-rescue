@@ -16,7 +16,12 @@ export type PolicyState =
   | "HANDED_TO_OPS"
   | "OPTED_OUT";
 
-export type AllowedAction = "reattempt" | "address" | "prepaid" | "rto";
+export type AllowedAction =
+  | "reattempt"
+  | "address"
+  | "address_and_reattempt"
+  | "prepaid"
+  | "rto";
 
 export interface PolicyAddressSlots {
   line1?: string;
@@ -117,8 +122,49 @@ function findNextValidIstDate(now: Date, preferredOffset = 1): string {
 const THANKS_REGEX =
   /^\s*(?:thanks|thank\s*you|dhanyavaad|shukriya|धन्यवाद|நன்றி)\s*[.!]*\s*$/i;
 
+const GREETING_REGEX =
+  /^\s*(?:hi|hello|hlo|helo|hey|namaste|namaskar|vanakkam|नमस्ते|வணக்கம்)\s*[.!]*\s*$/i;
+
 function isThanksMessage(rawText?: string): boolean {
   return Boolean(rawText && THANKS_REGEX.test(rawText));
+}
+
+function isGreetingMessage(rawText?: string): boolean {
+  return Boolean(rawText && GREETING_REGEX.test(rawText));
+}
+
+function renderBookingStatus(
+  slots: PolicySlots,
+  lang: Language,
+  brand: string,
+): string {
+  if (slots.pendingAction === "reattempt" && slots.date && slots.slot) {
+    return renderTemplate("booking_status_reattempt", lang, {
+      brand,
+      date: slots.date,
+      slot: formatSlot(slots.slot, lang),
+    });
+  }
+  if (
+    slots.pendingAction === "address" &&
+    slots.address?.line1 &&
+    slots.address?.landmark &&
+    slots.address?.pincode
+  ) {
+    return renderTemplate("booking_status_address", lang, {
+      brand,
+      line1: slots.address.line1,
+      landmark: slots.address.landmark,
+      pincode: slots.address.pincode,
+    });
+  }
+  if (slots.pendingAction === "prepaid") {
+    return renderTemplate("booking_status_prepaid", lang, { brand });
+  }
+  if (slots.pendingAction === "rto") {
+    return renderTemplate("booking_status_rto", lang, { brand });
+  }
+  return renderTemplate("booking_status", lang, { brand });
 }
 
 function isActionAllowed(
@@ -194,20 +240,57 @@ export function step(
     };
   }
 
-  // After DONE: confirm_yes/ok/thanks -> all_set; new change requests -> hand to ops
+  // After DONE:
+  // - confirm_yes/ok/thanks -> all_set
+  // - greeting or first short unclear message -> booking_status (stay in DONE)
+  // - explicit change request, complaint, or second unclear message -> hand to ops
   if (conversation.state === "DONE") {
-    if (
-      intent.type === "confirm_yes" ||
-      isThanksMessage(context?.rawText)
-    ) {
+    if (intent.type === "confirm_yes" || isThanksMessage(context?.rawText)) {
       return {
         newState: "DONE",
-        newSlots: slots,
+        newSlots: { ...slots, unclearCount: 0 },
         replies: [
           renderTemplate("all_set", lang, { brand: shipment.brand }),
         ],
         outboxActions: [],
         timelineEvents: [],
+      };
+    }
+
+    if (isGreetingMessage(context?.rawText)) {
+      return {
+        newState: "DONE",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [renderBookingStatus(slots, lang, shipment.brand)],
+        outboxActions: [],
+        timelineEvents: [],
+      };
+    }
+
+    if (intent.type === "unclear") {
+      const nextUnclear = (slots.unclearCount ?? 0) + 1;
+      if (nextUnclear < 2) {
+        return {
+          newState: "DONE",
+          newSlots: { ...slots, unclearCount: nextUnclear },
+          replies: [renderBookingStatus(slots, lang, shipment.brand)],
+          outboxActions: [],
+          timelineEvents: [],
+        };
+      }
+      return {
+        newState: "HANDED_TO_OPS",
+        newSlots: { ...slots, unclearCount: nextUnclear },
+        replies: [
+          renderTemplate("handoff_to_ops", lang, {
+            brand: shipment.brand,
+            opsContact,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [
+          { type: "HANDED_TO_OPS", data: { reason: "TWO_UNCLEAR" } },
+        ],
       };
     }
 
@@ -392,6 +475,54 @@ export function step(
         },
       };
     }
+
+    if (
+      pending === "address_and_reattempt" &&
+      slots.address?.line1 &&
+      slots.address?.landmark &&
+      slots.address?.pincode &&
+      slots.date &&
+      slots.slot
+    ) {
+      const addr = slots.address;
+      return {
+        newState: "CONFIRMING",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [],
+        outboxActions: [
+          {
+            action: "address",
+            payload: {
+              line1: addr.line1,
+              landmark: addr.landmark,
+              pincode: addr.pincode,
+            },
+          },
+          {
+            action: "reattempt",
+            payload: { date: slots.date, slot: slots.slot },
+          },
+        ],
+        timelineEvents: [
+          {
+            type: "ACTION_QUEUED",
+            data: { action: "address", pincode: addr.pincode },
+          },
+          {
+            type: "ACTION_QUEUED",
+            data: { action: "reattempt", date: slots.date, slot: slots.slot },
+          },
+        ],
+        pendingWrite: {
+          templateKey: "done_reattempt",
+          vars: {
+            brand: shipment.brand,
+            date: slots.date,
+            slot: formatSlot(slots.slot, lang),
+          },
+        },
+      };
+    }
   }
 
   // Handle step-by-step plain text answer while collecting address fields
@@ -434,12 +565,49 @@ export function step(
 
     const updatedSlot = intent.slot ?? slots.slot;
     let updatedDate = slots.date;
+    const dateRejectedEvents: PolicyTimelineEvent[] = [];
 
     if (intent.dayOffset !== undefined) {
       const target = toIstCalendar(now, intent.dayOffset);
       if (intent.dayOffset > 3 || target.weekday === 0) {
         const nextValid = findNextValidIstDate(now, 1);
         const effectiveSlot = updatedSlot ?? "morning";
+
+        // For ADDRESS_ISSUE without an address yet, remember suggested date/slot and ask for address first
+        if (
+          shipment.reasonCode === "ADDRESS_ISSUE" &&
+          (!slots.address?.line1 ||
+            !slots.address?.landmark ||
+            !slots.address?.pincode)
+        ) {
+          const nextSlots: PolicySlots = {
+            ...slots,
+            pendingAction: "address_and_reattempt",
+            date: nextValid,
+            slot: effectiveSlot,
+          };
+          const addrRes = continueAddressFlow(
+            lang,
+            shipment,
+            nextSlots,
+            slots.address ?? {},
+            context,
+          );
+          return {
+            ...addrRes,
+            timelineEvents: [
+              {
+                type: "DATE_REJECTED",
+                data: {
+                  dayOffset: intent.dayOffset,
+                  reason: target.weekday === 0 ? "SUNDAY" : "OUT_OF_RANGE",
+                },
+              },
+              ...addrRes.timelineEvents,
+            ],
+          };
+        }
+
         return {
           newState: "CONFIRMING",
           newSlots: {
@@ -470,6 +638,65 @@ export function step(
         };
       }
       updatedDate = target.date;
+    }
+
+    // For ADDRESS_ISSUE without a complete address yet, remember day/slot and ask for address first
+    if (
+      shipment.reasonCode === "ADDRESS_ISSUE" &&
+      (!slots.address?.line1 ||
+        !slots.address?.landmark ||
+        !slots.address?.pincode)
+    ) {
+      const nextSlots: PolicySlots = {
+        ...slots,
+        pendingAction: "address_and_reattempt",
+        ...(updatedDate ? { date: updatedDate } : {}),
+        ...(updatedSlot ? { slot: updatedSlot } : {}),
+      };
+      const addrRes = continueAddressFlow(
+        lang,
+        shipment,
+        nextSlots,
+        slots.address ?? {},
+        context,
+      );
+      return {
+        ...addrRes,
+        timelineEvents: [...dateRejectedEvents, ...addrRes.timelineEvents],
+      };
+    }
+
+    // If address is already collected and customer now adds a date/slot, confirm both together
+    if (
+      slots.address?.line1 &&
+      slots.address?.landmark &&
+      slots.address?.pincode &&
+      updatedDate &&
+      updatedSlot
+    ) {
+      return {
+        newState: "CONFIRMING",
+        newSlots: {
+          ...slots,
+          pendingAction: "address_and_reattempt",
+          date: updatedDate,
+          slot: updatedSlot,
+          expectingField: undefined,
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("confirm_address_and_reattempt", lang, {
+            brand: shipment.brand,
+            line1: slots.address.line1,
+            landmark: slots.address.landmark,
+            pincode: slots.address.pincode,
+            date: updatedDate,
+            slot: formatSlot(updatedSlot, lang),
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [],
+      };
     }
 
     if (updatedDate && updatedSlot) {
@@ -748,7 +975,8 @@ function continueAddressFlow(
       newState: "COLLECTING",
       newSlots: {
         ...slots,
-        pendingAction: "address",
+        pendingAction:
+          slots.date && slots.slot ? "address_and_reattempt" : "address",
         address: addr,
         expectingField: "line1",
         unclearCount: 0,
@@ -764,7 +992,8 @@ function continueAddressFlow(
       newState: "COLLECTING",
       newSlots: {
         ...slots,
-        pendingAction: "address",
+        pendingAction:
+          slots.date && slots.slot ? "address_and_reattempt" : "address",
         address: addr,
         expectingField: "landmark",
         unclearCount: 0,
@@ -780,12 +1009,38 @@ function continueAddressFlow(
       newState: "COLLECTING",
       newSlots: {
         ...slots,
-        pendingAction: "address",
+        pendingAction:
+          slots.date && slots.slot ? "address_and_reattempt" : "address",
         address: addr,
         expectingField: "pincode",
         unclearCount: 0,
       },
       replies: [renderTemplate("ask_pincode", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
+  if (slots.date && slots.slot) {
+    return {
+      newState: "CONFIRMING",
+      newSlots: {
+        ...slots,
+        pendingAction: "address_and_reattempt",
+        address: addr,
+        expectingField: undefined,
+        unclearCount: 0,
+      },
+      replies: [
+        renderTemplate("confirm_address_and_reattempt", lang, {
+          brand: shipment.brand,
+          line1: addr.line1,
+          landmark: addr.landmark,
+          pincode: addr.pincode,
+          date: slots.date,
+          slot: formatSlot(slots.slot, lang),
+        }),
+      ],
       outboxActions: [],
       timelineEvents,
     };
