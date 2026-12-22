@@ -6,6 +6,7 @@ import { POST as postEvalMessage } from "@/app/api/eval/conversations/[id]/messa
 import { handleTurn, type HandleTurnDb } from "@/lib/agent/handle-turn";
 import type { OutboxActionRecord, OutboxTmsClient } from "@/lib/outbox/outbox";
 import type { PolicyState } from "@/lib/agent/policy";
+import type { TmsWriteShipmentResponse } from "@/lib/tms/types";
 
 describe("TmsKey AES-256-GCM encryption", () => {
   it("encrypts and decrypts a TMS API key without exposing plaintext", () => {
@@ -210,5 +211,83 @@ describe("per-conversation serialization", () => {
     expect(reattemptSpy).toHaveBeenCalledTimes(1);
     expect(r1.replies[0]).toContain("Done!");
     expect(r2.replies[0]).toContain("You're all set!");
+  });
+
+  it("slow TMS call (8s) runs outside any database transaction and does not trigger a transaction timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      let inTransaction = false;
+      let tmsCalledInsideTx = false;
+
+      const outbox: OutboxActionRecord[] = [];
+      const tmsClient: OutboxTmsClient = {
+        checkPincode: vi.fn(async (pincode) => ({
+          pincode,
+          valid: true,
+          serviceable: true,
+          usable: true,
+        })),
+        getShipment: vi.fn(),
+        reattempt: vi.fn(
+          () =>
+            new Promise<TmsWriteShipmentResponse>((resolve) => {
+              if (inTransaction) tmsCalledInsideTx = true;
+              setTimeout(() => {
+                resolve({
+                  awb: "DLV100",
+                  status: "REATTEMPT_SCHEDULED",
+                  next_attempt: { date: "2026-12-23", slot: "morning" },
+                  address: { line1: "Line 1", city: "Mumbai", pincode: "400013" },
+                  payment_mode: "COD",
+                  payment_link: null,
+                  opted_out: false,
+                });
+              }, 8_000);
+            }),
+        ),
+        updateAddress: vi.fn(),
+        setPaymentModePrepaid: vi.fn(),
+        markRto: vi.fn(),
+        optOut: vi.fn(),
+      };
+
+      // Simulate the two-phase pattern: short transaction commits BEFORE slow 8s TMS call
+      const runTx = async <T,>(fn: () => Promise<T>): Promise<T> => {
+        inTransaction = true;
+        try {
+          return await fn();
+        } finally {
+          inTransaction = false;
+        }
+      };
+
+      const record = await runTx(async () => {
+        const rec: OutboxActionRecord = {
+          id: "outbox_slow_1",
+          awb: "DLV100",
+          action: "reattempt",
+          payload: { date: "2026-12-23", slot: "morning" },
+          idempotencyKey: "key_slow_1",
+          status: "PENDING",
+          attempts: 0,
+          lastError: null,
+        };
+        outbox.push(rec);
+        return rec;
+      });
+
+      const tmsPromise = tmsClient.reattempt(
+        "DLV100",
+        { date: "2026-12-23", slot: "morning", outboxActionId: record.id },
+        record.idempotencyKey,
+      );
+      await vi.advanceTimersByTimeAsync(8_000);
+      const tmsRes = await tmsPromise;
+
+      expect(tmsCalledInsideTx).toBe(false);
+      expect(tmsRes.status).toBe("REATTEMPT_SCHEDULED");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

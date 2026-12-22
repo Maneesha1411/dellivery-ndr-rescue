@@ -21,6 +21,7 @@ async function main() {
       page1.data.find(
         (d) =>
           d.awb !== "DLVFC73100000" &&
+          d.awb !== "DLVFC73100001" &&
           d.reason_code === "CUSTOMER_NOT_REACHABLE",
       ) ?? page1.data[0];
 

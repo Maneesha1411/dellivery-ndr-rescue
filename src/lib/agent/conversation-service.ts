@@ -1,15 +1,23 @@
 import type { PrismaClient } from "@/generated/prisma/client";
-import { upsertEncryptedTmsKey, resolveTmsKeyForShipment } from "@/lib/db/tms-keys";
+import {
+  resolveTmsKeyForShipment,
+  upsertEncryptedTmsKey,
+} from "@/lib/db/tms-keys";
 import { hashPhone } from "@/lib/intake";
+import {
+  enqueueOutboxAction,
+  formatDoneMessage,
+  runOutboxAction,
+  type OutboxActionRecord,
+} from "@/lib/outbox/outbox";
 import { createTmsClient } from "@/lib/tms/client";
 import { PostgresTmsRateLimiter } from "@/lib/tms/rate-limiter";
-import { handleTurn } from "./handle-turn";
 import {
   openingLanguage,
   resolveReplyLanguage,
   type Language,
 } from "./language";
-import type { PolicySlots, PolicyState } from "./policy";
+import { step, type PolicySlots, type PolicyState } from "./policy";
 import { getOpeningTemplateKey, renderTemplate } from "./templates";
 import { understand } from "./understand";
 
@@ -154,193 +162,323 @@ export async function processCustomerMessage(params: {
   conversationId: string;
   text: string;
   now?: Date;
+  opsContact?: string;
 }): Promise<{
   notFound?: boolean;
   state?: string;
   messages: Array<{ text: string }>;
 }> {
-  const { prisma, conversationId, text, now = new Date() } = params;
+  const {
+    prisma,
+    conversationId,
+    text,
+    now = new Date(),
+    opsContact = "NDR Support Desk",
+  } = params;
 
-  // Serialize turns per conversationId with a Postgres transaction-scoped advisory lock
-  return prisma.$transaction(
-    async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+  // 1. Pre-fetch outside any transaction for LLM understanding & pincode check
+  const initialConv = await prisma.conversation.findUnique({
+    where: { id: conversationId },
+    include: { shipment: true },
+  });
 
-      const conv = await tx.conversation.findUnique({
-        where: { id: conversationId },
-        include: { shipment: true },
-      });
+  if (!initialConv) {
+    return { notFound: true, messages: [] };
+  }
 
-      if (!conv) {
-        return { notFound: true, messages: [] };
-      }
+  if (
+    initialConv.state === "OPTED_OUT" ||
+    initialConv.shipment.status === "OPTED_OUT" ||
+    initialConv.mode === "HUMAN"
+  ) {
+    return { state: initialConv.state, messages: [] };
+  }
 
-      const shipment = conv.shipment;
-      if (
-        conv.state === "OPTED_OUT" ||
-        shipment.status === "OPTED_OUT" ||
-        conv.mode === "HUMAN"
-      ) {
-        return { state: conv.state, messages: [] };
-      }
-
-      const priorCustomerMessages = await tx.message.count({
-        where: { conversationId: conv.id, direction: "IN" },
-      });
-      const isFirstCustomerReply = priorCustomerMessages === 0;
-
-      const currentLang = (conv.language as Language | null) ?? "en";
-      const nextLang = resolveReplyLanguage(
-        currentLang,
-        text,
-        isFirstCustomerReply,
-      );
-
-      await tx.message.create({
-        data: {
-          conversationId: conv.id,
-          direction: "IN",
-          author: "CUSTOMER",
-          text,
-        },
-      });
-
-      await tx.conversation.update({
-        where: { id: conv.id },
-        data: {
-          language: nextLang,
-          lastCustomerAt: now,
-        },
-      });
-
-      const tmsApiKey = await resolveTmsKeyForShipment(
-        prisma,
-        shipment.tmsKeyRef,
-      );
-      const tmsClient = createTmsClient({
-        baseUrl: getTmsBaseUrl(),
-        apiKey: tmsApiKey,
-        rateLimiter: new PostgresTmsRateLimiter(prisma),
-      });
-
-      const intent = await understand(text, {
-        conversationId: conv.id,
-        knownPii: {
-          name: shipment.customerName,
-          phone: shipment.phone,
-          addressLine1: shipment.addressLine1,
-        },
-        db: tx,
-        now,
-      });
-
-      const result = await handleTurn({
-        conversationId: conv.id,
-        conversation: {
-          state: conv.state as PolicyState,
-          language: nextLang,
-          mode: conv.mode,
-          slots: (conv.slots as PolicySlots | null) ?? {},
-        },
-        shipment: {
-          awb: shipment.awb,
-          brand: shipment.brand,
-          reasonCode: shipment.reasonCode,
-          status: shipment.status,
-          city: shipment.city,
-        },
-        intent,
-        now,
-        tmsClient,
-        db: {
-          $transaction: async (fn) =>
-            fn({
-              conversation: {
-                update: (args) =>
-                  tx.conversation.update({
-                    where: args.where,
-                    data: {
-                      state: args.data.state,
-                      slots: args.data.slots as never,
-                    },
-                  }),
-              },
-              timelineEvent: {
-                createMany: (args) =>
-                  tx.timelineEvent.createMany({
-                    data: args.data as never,
-                  }),
-              },
-              outboxAction: {
-                create: async (args) => {
-                  const created = await tx.outboxAction.create({
-                    data: {
-                      awb: args.data.awb,
-                      action: args.data.action,
-                      payload: args.data.payload as never,
-                      idempotencyKey: args.data.idempotencyKey,
-                      status: args.data.status,
-                    },
-                  });
-                  return {
-                    id: created.id,
-                    awb: created.awb,
-                    action: created.action,
-                    payload: created.payload as Record<string, unknown>,
-                    idempotencyKey: created.idempotencyKey,
-                    status: created.status,
-                    attempts: created.attempts,
-                    lastError: created.lastError,
-                  };
-                },
-              },
-            }),
-          outboxAction: tx.outboxAction,
-          timelineEvent: tx.timelineEvent as never,
-          conversation: tx.conversation,
-        },
-        rawText: text,
-      });
-
-      if (result.newState === "OPTED_OUT") {
-        await tx.optOut.upsert({
-          where: { phoneHash: shipment.phoneHash },
-          create: { phoneHash: shipment.phoneHash },
-          update: {},
-        });
-        await tx.shipment.update({
-          where: { awb: shipment.awb },
-          data: { status: "OPTED_OUT" },
-        });
-      } else if (result.newState === "DONE") {
-        const outcome = result.newSlots.pendingAction;
-        await tx.shipment.update({
-          where: { awb: shipment.awb },
-          data: { status: outcome === "rto" ? "RTO" : "RESOLVED" },
-        });
-      } else if (result.newState === "HANDED_TO_OPS") {
-        await tx.shipment.update({
-          where: { awb: shipment.awb },
-          data: { status: "HANDED_TO_OPS" },
-        });
-      }
-
-      if (result.replies.length > 0) {
-        await tx.message.createMany({
-          data: result.replies.map((replyText) => ({
-            conversationId: conv.id,
-            direction: "OUT" as const,
-            author: "AGENT" as const,
-            text: replyText,
-          })),
-        });
-      }
-
-      return {
-        state: result.newState,
-        messages: result.replies.map((replyText) => ({ text: replyText })),
-      };
+  const intent = await understand(text, {
+    conversationId: initialConv.id,
+    knownPii: {
+      name: initialConv.shipment.customerName,
+      phone: initialConv.shipment.phone,
+      addressLine1: initialConv.shipment.addressLine1,
     },
-    { timeout: 30_000, maxWait: 10_000 },
+    db: prisma,
+    now,
+  });
+
+  const tmsApiKey = await resolveTmsKeyForShipment(
+    prisma,
+    initialConv.shipment.tmsKeyRef,
   );
+  const tmsClient = createTmsClient({
+    baseUrl: getTmsBaseUrl(),
+    apiKey: tmsApiKey,
+    rateLimiter: new PostgresTmsRateLimiter(prisma),
+  });
+
+  let pincodeUsable: boolean | undefined;
+  const candidatePin = intent.address?.pincode;
+  if (candidatePin && /^\d{6}$/.test(candidatePin)) {
+    try {
+      const check = await tmsClient.checkPincode(candidatePin);
+      pincodeUsable = check.usable;
+    } catch {
+      pincodeUsable = undefined;
+    }
+  }
+
+  // 2. Short transaction: advisory lock -> re-read state -> pure step() -> persist & enqueue outbox
+  const txOutcome = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+
+    const conv = await tx.conversation.findUnique({
+      where: { id: conversationId },
+      include: { shipment: true },
+    });
+
+    if (!conv) {
+      return { kind: "not_found" as const };
+    }
+
+    const shipment = conv.shipment;
+    if (
+      conv.state === "OPTED_OUT" ||
+      shipment.status === "OPTED_OUT" ||
+      conv.mode === "HUMAN"
+    ) {
+      return { kind: "early_exit" as const, state: conv.state };
+    }
+
+    const priorCustomerMessages = await tx.message.count({
+      where: { conversationId: conv.id, direction: "IN" },
+    });
+    const nextLang = resolveReplyLanguage(
+      (conv.language as Language | null) ?? "en",
+      text,
+      priorCustomerMessages === 0,
+    );
+
+    await tx.message.create({
+      data: {
+        conversationId: conv.id,
+        direction: "IN",
+        author: "CUSTOMER",
+        text,
+      },
+    });
+
+    const result = step(
+      {
+        state: conv.state as PolicyState,
+        language: nextLang,
+        mode: conv.mode,
+        slots: (conv.slots as PolicySlots | null) ?? {},
+      },
+      {
+        awb: shipment.awb,
+        brand: shipment.brand,
+        reasonCode: shipment.reasonCode,
+        status: shipment.status,
+        city: shipment.city,
+      },
+      intent,
+      now,
+      { pincodeUsable, opsContact, rawText: text },
+    );
+
+    await tx.conversation.update({
+      where: { id: conv.id },
+      data: {
+        state: result.newState,
+        slots: result.newSlots as never,
+        language: nextLang,
+        lastCustomerAt: now,
+      },
+    });
+
+    if (result.timelineEvents.length > 0) {
+      await tx.timelineEvent.createMany({
+        data: result.timelineEvents.map((e) => ({
+          awb: shipment.awb,
+          type: e.type,
+          data: e.data as never,
+        })),
+      });
+    }
+
+    const enqueued: OutboxActionRecord[] = [];
+    for (const act of result.outboxActions) {
+      const rec = await enqueueOutboxAction(
+        {
+          outboxAction: {
+            create: async (args) => {
+              const created = await tx.outboxAction.create({
+                data: {
+                  awb: args.data.awb,
+                  action: args.data.action,
+                  payload: args.data.payload as never,
+                  idempotencyKey: args.data.idempotencyKey,
+                  status: args.data.status,
+                },
+              });
+              return {
+                id: created.id,
+                awb: created.awb,
+                action: created.action,
+                payload: created.payload as Record<string, unknown>,
+                idempotencyKey: created.idempotencyKey,
+                status: created.status,
+                attempts: created.attempts,
+                lastError: created.lastError,
+              };
+            },
+          },
+        },
+        {
+          awb: shipment.awb,
+          action: act.action,
+          payload: act.payload,
+        },
+      );
+      enqueued.push(rec);
+    }
+
+    if (result.newState === "OPTED_OUT") {
+      await tx.optOut.upsert({
+        where: { phoneHash: shipment.phoneHash },
+        create: { phoneHash: shipment.phoneHash },
+        update: {},
+      });
+      await tx.shipment.update({
+        where: { awb: shipment.awb },
+        data: { status: "OPTED_OUT" },
+      });
+    } else if (result.newState === "HANDED_TO_OPS") {
+      await tx.shipment.update({
+        where: { awb: shipment.awb },
+        data: { status: "HANDED_TO_OPS" },
+      });
+    }
+
+    if (!result.pendingWrite && result.replies.length > 0) {
+      await tx.message.createMany({
+        data: result.replies.map((replyText) => ({
+          conversationId: conv.id,
+          direction: "OUT" as const,
+          author: "AGENT" as const,
+          text: replyText,
+        })),
+      });
+    }
+
+    return {
+      kind: "processed" as const,
+      convId: conv.id,
+      language: nextLang,
+      shipment,
+      result,
+      enqueued,
+    };
+  });
+
+  if (txOutcome.kind === "not_found") {
+    return { notFound: true, messages: [] };
+  }
+  if (txOutcome.kind === "early_exit") {
+    return { state: txOutcome.state, messages: [] };
+  }
+
+  const { result, enqueued, shipment, language, convId } = txOutcome;
+
+  if (!result.pendingWrite || enqueued.length === 0) {
+    return {
+      state: result.newState,
+      messages: result.replies.map((replyText) => ({ text: replyText })),
+    };
+  }
+
+  // 3. Outside any transaction: execute outbox action against TMS
+  const primaryRecord = enqueued[0];
+  const outboxResult = await runOutboxAction(
+    {
+      outboxAction: prisma.outboxAction,
+      timelineEvent: prisma.timelineEvent as never,
+    },
+    tmsClient,
+    primaryRecord,
+    shipment.city,
+  );
+
+  let finalState: string = result.newState;
+  let finalReply: string;
+
+  if (outboxResult.ok) {
+    finalState = primaryRecord.action === "opt-out" ? "OPTED_OUT" : "DONE";
+    finalReply = formatDoneMessage(
+      primaryRecord,
+      outboxResult.response,
+      language,
+      shipment.brand,
+    );
+  } else if (outboxResult.pending) {
+    finalReply = renderTemplate("request_saved", language, {
+      brand: shipment.brand,
+    });
+  } else {
+    finalState = "HANDED_TO_OPS";
+    finalReply = renderTemplate("handoff_to_ops", language, {
+      brand: shipment.brand,
+      opsContact,
+    });
+  }
+
+  // 4. Short final transaction: persist final state, shipment status, and reply message
+  await prisma.$transaction(async (tx) => {
+    if (outboxResult.ok) {
+      await tx.conversation.update({
+        where: { id: convId },
+        data: {
+          state: finalState,
+          resolvedAt: now,
+          outcome: primaryRecord.action,
+        },
+      });
+      await tx.shipment.update({
+        where: { awb: shipment.awb },
+        data: { status: primaryRecord.action === "rto" ? "RTO" : "RESOLVED" },
+      });
+    } else if (!outboxResult.pending) {
+      await tx.conversation.update({
+        where: { id: convId },
+        data: { state: "HANDED_TO_OPS" },
+      });
+      await tx.shipment.update({
+        where: { awb: shipment.awb },
+        data: { status: "HANDED_TO_OPS" },
+      });
+      await tx.timelineEvent.create({
+        data: {
+          awb: shipment.awb,
+          type: "HANDED_TO_OPS",
+          data: {
+            reason: "TMS_VALIDATION_ERROR",
+            action: primaryRecord.action,
+          },
+        },
+      });
+    }
+
+    await tx.message.create({
+      data: {
+        conversationId: convId,
+        direction: "OUT",
+        author: "AGENT",
+        text: finalReply,
+      },
+    });
+  });
+
+  return {
+    state: finalState,
+    messages: [{ text: finalReply }],
+  };
 }
