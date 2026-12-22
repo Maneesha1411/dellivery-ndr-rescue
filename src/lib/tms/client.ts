@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { InMemoryTmsRateLimiter, type TmsRateLimiter } from "./rate-limiter";
+import {
+  InMemoryTmsRateLimiter,
+  type RateLimitPriority,
+  type TmsRateLimiter,
+} from "./rate-limiter";
 import type {
   ReattemptInput,
   TmsErrorBody,
@@ -56,10 +60,18 @@ export class TmsUnavailableError extends Error {
   }
 }
 
+export class TmsNoCapacityError extends Error {
+  constructor(message = "TMS background rate-limit capacity exhausted") {
+    super(message);
+    this.name = "TmsNoCapacityError";
+  }
+}
+
 export interface TmsClientOptions {
   baseUrl: string;
   apiKey: string;
   rateLimiter?: TmsRateLimiter;
+  priority?: RateLimitPriority;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
   maxAttempts?: number;
@@ -134,6 +146,7 @@ export class TmsClient {
   private readonly apiKey: string;
   private readonly keyHash: string;
   private readonly rateLimiter: TmsRateLimiter;
+  private readonly priority: RateLimitPriority;
   private readonly fetchFn: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxAttempts: number;
@@ -148,6 +161,7 @@ export class TmsClient {
     this.apiKey = options.apiKey;
     this.keyHash = hashApiKey(options.apiKey);
     this.rateLimiter = options.rateLimiter ?? new InMemoryTmsRateLimiter();
+    this.priority = options.priority ?? "interactive";
     this.fetchFn = options.fetchFn ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxAttempts = options.maxAttempts ?? MAX_ATTEMPTS;
@@ -176,7 +190,12 @@ export class TmsClient {
     let lastErrorMessage = "TMS request failed";
 
     for (let attempt = 1; attempt <= this.maxAttempts; attempt++) {
-      await this.rateLimiter.acquire(this.keyHash);
+      const acquired = await this.rateLimiter.acquire(this.keyHash, {
+        priority: this.priority,
+      });
+      if (!acquired) {
+        throw new TmsNoCapacityError();
+      }
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);

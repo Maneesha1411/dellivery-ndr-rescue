@@ -75,6 +75,8 @@ model Conversation {
   language       String?
   slots          Json             @default("{}")
   mode           ConversationMode @default(AGENT)
+  openedAt       DateTime?
+  closeReason    String?
   reminderSentAt DateTime?
   lastCustomerAt DateTime?
   resolvedAt     DateTime?

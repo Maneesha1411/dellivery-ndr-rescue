@@ -98,6 +98,21 @@ export async function startConversationForAwb(params: {
   });
 
   if (isOptedOut) {
+    const existingActive = await prisma.conversation.findFirst({
+      where: {
+        awb: ndr.awb,
+        state: { notIn: ["CLOSED", "DONE", "OPTED_OUT"] },
+      },
+      select: { id: true },
+    });
+    if (existingActive) {
+      await prisma.conversation.update({
+        where: { id: existingActive.id },
+        data: { state: "OPTED_OUT" },
+      });
+      return { conversation_id: existingActive.id, messages: [] };
+    }
+
     const conv = await prisma.conversation.create({
       data: {
         awb: ndr.awb,
@@ -108,6 +123,68 @@ export async function startConversationForAwb(params: {
       select: { id: true },
     });
     return { conversation_id: conv.id, messages: [] };
+  }
+
+  // Reuse existing active conversation for this AWB if one already exists
+  const existingActive = await prisma.conversation.findFirst({
+    where: {
+      awb: ndr.awb,
+      state: { notIn: ["CLOSED", "DONE", "OPTED_OUT"] },
+    },
+    include: {
+      messages: {
+        orderBy: { createdAt: "asc" },
+        select: { text: true },
+      },
+    },
+  });
+
+  if (existingActive) {
+    if (existingActive.state === "INIT" && existingActive.messages.length === 0) {
+      const openingText = renderTemplate(
+        getOpeningTemplateKey(ndr.reason_code),
+        lang,
+        { brand: ndr.brand },
+      );
+
+      await prisma.$transaction(async (tx) => {
+        await tx.conversation.update({
+          where: { id: existingActive.id },
+          data: { state: "OPENED", language: lang, openedAt: new Date() },
+        });
+        await tx.message.create({
+          data: {
+            conversationId: existingActive.id,
+            direction: "OUT",
+            author: "AGENT",
+            text: openingText,
+          },
+        });
+        const hasOpeningEvent = await tx.timelineEvent.findFirst({
+          where: { awb: ndr.awb, type: "OPENING_SENT" },
+          select: { id: true },
+        });
+        if (!hasOpeningEvent) {
+          await tx.timelineEvent.create({
+            data: {
+              awb: ndr.awb,
+              type: "OPENING_SENT",
+              data: { language: lang },
+            },
+          });
+        }
+      });
+
+      return {
+        conversation_id: existingActive.id,
+        messages: [{ text: openingText }],
+      };
+    }
+
+    return {
+      conversation_id: existingActive.id,
+      messages: existingActive.messages.map((m) => ({ text: m.text })),
+    };
   }
 
   const openingText = renderTemplate(
@@ -123,6 +200,7 @@ export async function startConversationForAwb(params: {
         state: "OPENED",
         language: lang,
         mode: "AGENT",
+        openedAt: new Date(),
       },
       select: { id: true },
     });
@@ -139,12 +217,8 @@ export async function startConversationForAwb(params: {
     await tx.timelineEvent.create({
       data: {
         awb: ndr.awb,
-        type: "NDR_RECEIVED",
-        data: {
-          ndrId: ndr.ndr_id,
-          reasonCode: ndr.reason_code,
-          attemptNo: ndr.attempt_no,
-        },
+        type: "OPENING_SENT",
+        data: { language: lang },
       },
     });
 

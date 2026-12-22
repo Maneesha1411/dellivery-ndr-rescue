@@ -3,6 +3,7 @@ import { formatSlot, renderTemplate } from "@/lib/agent/templates";
 import type { PrismaClient } from "@/generated/prisma/client";
 import {
   deriveIdempotencyKey,
+  TmsNoCapacityError,
   TmsUnavailableError,
   TmsValidationError,
 } from "@/lib/tms/client";
@@ -163,7 +164,8 @@ export type RunOutboxActionResult =
   | {
       ok: false;
       pending: boolean;
-      error: TmsValidationError | TmsUnavailableError;
+      noCapacity?: boolean;
+      error: TmsValidationError | TmsUnavailableError | TmsNoCapacityError;
     };
 
 async function verifyLostResponseViaTimeline(
@@ -291,6 +293,10 @@ export async function runOutboxAction(
 
     return { ok: true, response };
   } catch (err) {
+    if (err instanceof TmsNoCapacityError) {
+      return { ok: false, pending: true, noCapacity: true, error: err };
+    }
+
     if (err instanceof TmsUnavailableError) {
       await db.timelineEvent.create({
         data: {
@@ -481,6 +487,7 @@ export interface RunOutboxOptions {
   awb?: string;
   opsContact?: string;
   limit?: number;
+  hasBudget?: () => boolean;
 }
 
 export interface RunOutboxSummary {
@@ -488,6 +495,7 @@ export interface RunOutboxSummary {
   confirmed: number;
   stillPending: number;
   failed: number;
+  stoppedReason?: "capacity" | "time";
 }
 
 /**
@@ -503,16 +511,26 @@ export async function runOutbox(
     awb,
     opsContact = "NDR Support Desk",
     limit = 20,
+    hasBudget = () => true,
   } = options;
 
   let confirmed = 0;
   let stillPending = 0;
   let failed = 0;
+  let stoppedReason: "capacity" | "time" | undefined;
 
   const processed = await db.claimAndRunPending(
     awb,
     limit,
     async ({ record, shipment, conversation, tx }) => {
+      if (stoppedReason) {
+        return;
+      }
+      if (!hasBudget()) {
+        stoppedReason = "time";
+        return;
+      }
+
       const res = await runOutboxAction(
         {
           outboxAction: tx.outboxAction,
@@ -556,6 +574,9 @@ export async function runOutbox(
 
       if (res.pending) {
         stillPending += 1;
+        if (res.noCapacity) {
+          stoppedReason = "capacity";
+        }
         return;
       }
 
@@ -587,5 +608,11 @@ export async function runOutbox(
     },
   );
 
-  return { processed, confirmed, stillPending, failed };
+  return {
+    processed,
+    confirmed,
+    stillPending,
+    failed,
+    ...(stoppedReason ? { stoppedReason } : {}),
+  };
 }

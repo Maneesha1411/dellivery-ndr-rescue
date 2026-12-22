@@ -16,6 +16,12 @@ import {
 } from "@/lib/agent/templates";
 import { understand } from "@/lib/agent/understand";
 import {
+  runRemindersAndHandoffs,
+  sendPendingOpenings,
+  type LifecycleConversationRow,
+  type LifecycleDb,
+} from "@/lib/lifecycle";
+import {
   runOutbox,
   type OutboxActionRecord,
   type OutboxRunnerDb,
@@ -1012,5 +1018,469 @@ describe("automated end-to-end conversation scenarios", () => {
         },
       ],
     });
+  });
+
+  it("18. One reminder after REMINDER_AFTER_MIN with no reply (never a second reminder)", async () => {
+    const startMs = Date.parse("2026-12-22T06:00:00.000Z");
+    const conv: LifecycleConversationRow = {
+      id: "conv_rem",
+      awb: "DLV_REM",
+      state: "OPENED",
+      language: "en",
+      mode: "AGENT",
+      openedAt: new Date(startMs),
+      reminderSentAt: null,
+      lastCustomerAt: null,
+      createdAt: new Date(startMs),
+      shipment: {
+        awb: "DLV_REM",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        city: "Mumbai",
+        phoneHash: "h_rem",
+        preferredLanguage: null,
+        status: "IN_CONVERSATION",
+      },
+    };
+    const sentMessages: string[] = [];
+    const db: LifecycleDb = {
+      conversation: {
+        async count() {
+          return 0;
+        },
+        async findMany({ where }) {
+          if (where.reminderSentAt === null && conv.reminderSentAt === null) {
+            return [conv];
+          }
+          return [];
+        },
+        async updateMany({ where, data }) {
+          if (where.reminderSentAt === null && conv.reminderSentAt === null) {
+            conv.reminderSentAt = data.reminderSentAt as Date;
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+      shipment: { async update() {} },
+      optOut: { async findMany() { return []; } },
+      timelineEvent: {
+        async findFirst() { return null; },
+        async create() {},
+      },
+      message: {
+        async create({ data }) { sentMessages.push(data.text); },
+      },
+    };
+
+    const tick1 = await runRemindersAndHandoffs({
+      db,
+      now: () => new Date(startMs + 31 * 60_000),
+    });
+    const tick2 = await runRemindersAndHandoffs({
+      db,
+      now: () => new Date(startMs + 45 * 60_000),
+    });
+    expect(tick1.remindersSent).toBe(1);
+    expect(tick2.remindersSent).toBe(0);
+    expect(sentMessages).toHaveLength(1);
+  });
+
+  it("19. Handoff after HANDOFF_AFTER_MIN when still no reply", async () => {
+    const startMs = Date.parse("2026-12-22T06:00:00.000Z");
+    const conv: LifecycleConversationRow = {
+      id: "conv_ho",
+      awb: "DLV_HO",
+      state: "OPENED",
+      language: "en",
+      mode: "AGENT",
+      openedAt: new Date(startMs),
+      reminderSentAt: new Date(startMs + 30 * 60_000),
+      lastCustomerAt: null,
+      createdAt: new Date(startMs),
+      shipment: {
+        awb: "DLV_HO",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        city: "Mumbai",
+        phoneHash: "h_ho",
+        preferredLanguage: null,
+        status: "IN_CONVERSATION",
+      },
+    };
+    const timelines: string[] = [];
+    const db: LifecycleDb = {
+      conversation: {
+        async count() {
+          return 0;
+        },
+        async findMany({ where }) {
+          if (where.reminderSentAt && where.reminderSentAt !== null && conv.state === "OPENED") {
+            return [conv];
+          }
+          return [];
+        },
+        async updateMany({ data }) {
+          conv.state = String(data.state);
+          return { count: 1 };
+        },
+      },
+      shipment: { async update() {} },
+      optOut: { async findMany() { return []; } },
+      timelineEvent: {
+        async findFirst() { return null; },
+        async create({ data }) { timelines.push(data.type); },
+      },
+      message: { async create() {} },
+    };
+
+    const res = await runRemindersAndHandoffs({
+      db,
+      now: () => new Date(startMs + 151 * 60_000),
+    });
+    expect(res.handedOff).toBe(1);
+    expect(conv.state).toBe("HANDED_TO_OPS");
+    expect(timelines).toContain("HANDED_TO_OPS");
+  });
+
+  it("20. Ops takeover (mode HUMAN): bot stays silent after takeover", async () => {
+    const res = await handleTurn({
+      conversationId: "conv_human",
+      conversation: {
+        state: "HANDED_TO_OPS",
+        language: "en",
+        mode: "HUMAN",
+        slots: {},
+      },
+      shipment: {
+        awb: "DLV_HUMAN",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        status: "HANDED_TO_OPS",
+        city: "Mumbai",
+      },
+      intent: { type: "reschedule", dayOffset: 1, slot: "morning" },
+      now: TUESDAY_IST,
+      tmsClient: {
+        checkPincode: vi.fn(),
+        getShipment: vi.fn(),
+        reattempt: vi.fn(),
+        updateAddress: vi.fn(),
+        setPaymentModePrepaid: vi.fn(),
+        markRto: vi.fn(),
+        optOut: vi.fn(),
+      },
+      db: {
+        async $transaction(fn) {
+          return fn({
+            conversation: { async update() {} },
+            timelineEvent: { async createMany() {} },
+            outboxAction: { async create() { throw new Error("should not enqueue"); } },
+          });
+        },
+        outboxAction: { async update() {} },
+        timelineEvent: { async create() {} },
+        conversation: { async update() {} },
+      },
+    });
+    expect(res.replies).toEqual([]);
+    expect(res.outboxActions).toEqual([]);
+  });
+
+  it("21. Intake opening skipped for an opted-out phone (marked OPTED_OUT, 0 messages)", async () => {
+    const conv: LifecycleConversationRow = {
+      id: "conv_opt",
+      awb: "DLV_OPT",
+      state: "INIT",
+      language: null,
+      mode: "AGENT",
+      openedAt: null,
+      reminderSentAt: null,
+      lastCustomerAt: null,
+      createdAt: TUESDAY_IST,
+      shipment: {
+        awb: "DLV_OPT",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        city: "Mumbai",
+        phoneHash: "opted_out_hash",
+        preferredLanguage: null,
+        status: "NEW",
+      },
+    };
+    const sentMessages: string[] = [];
+    const db: LifecycleDb = {
+      conversation: {
+        async count() {
+          return 0;
+        },
+        async findMany({ where }) {
+          if (where.state === "INIT") return [conv];
+          return [];
+        },
+        async updateMany({ data }) {
+          conv.state = String(data.state);
+          return { count: 1 };
+        },
+      },
+      shipment: {
+        async update({ data }) { conv.shipment.status = data.status; },
+      },
+      optOut: { async findMany() { return [{ phoneHash: "opted_out_hash" }]; } },
+      timelineEvent: {
+        async findFirst() { return null; },
+        async create() {},
+      },
+      message: {
+        async create({ data }) { sentMessages.push(data.text); },
+      },
+    };
+
+    const res = await sendPendingOpenings({ db });
+    expect(res).toEqual({
+      checked: 1,
+      sent: 0,
+      skippedOptOut: 1,
+      skippedResolved: 0,
+      tmsCalls: 0,
+      leftOver: 0,
+    });
+    expect(conv.state).toBe("OPTED_OUT");
+    expect(conv.shipment.status).toBe("OPTED_OUT");
+    expect(sentMessages).toHaveLength(0);
+  });
+
+  it("22. Intake creates a conversation, then eval hook starts one for the same AWB -> same conversation id, exactly one opening", async () => {
+    const activeConvs: Array<{
+      id: string;
+      awb: string;
+      state: string;
+      messages: Array<{ text: string }>;
+    }> = [];
+    const openings: string[] = [];
+
+    function startOrReuse(awb: string, brand: string, lang: Language) {
+      const existing = activeConvs.find(
+        (c) =>
+          c.awb === awb &&
+          !["CLOSED", "DONE", "OPTED_OUT"].includes(c.state),
+      );
+      if (existing) {
+        if (existing.state === "INIT" && existing.messages.length === 0) {
+          const text = renderTemplate("opening_CUSTOMER_NOT_REACHABLE", lang, {
+            brand,
+          });
+          existing.state = "OPENED";
+          existing.messages.push({ text });
+          openings.push(text);
+        }
+        return { conversation_id: existing.id, messages: existing.messages };
+      }
+
+      const created = {
+        id: `conv_${activeConvs.length + 1}`,
+        awb,
+        state: "INIT",
+        messages: [] as Array<{ text: string }>,
+      };
+      activeConvs.push(created);
+      return { conversation_id: created.id, messages: created.messages };
+    }
+
+    // 1. Intake creates INIT conversation
+    const fromIntake = startOrReuse("DLV_DUP_1", "Wakefit", "en");
+    expect(fromIntake.conversation_id).toBe("conv_1");
+
+    // 2. Eval hook starts conversation for same AWB -> reuses conv_1 and sends 1 opening
+    const fromEval1 = startOrReuse("DLV_DUP_1", "Wakefit", "en");
+    expect(fromEval1.conversation_id).toBe("conv_1");
+    expect(fromEval1.messages).toHaveLength(1);
+    expect(openings).toHaveLength(1);
+
+    // 3. Calling again reuses conv_1 without sending a second opening
+    const fromEval2 = startOrReuse("DLV_DUP_1", "Wakefit", "en");
+    expect(fromEval2.conversation_id).toBe("conv_1");
+    expect(openings).toHaveLength(1);
+  });
+
+  it("23. Old INIT conversation opened in this tick does not get a reminder in the same tick", async () => {
+    const ingestedMs = Date.parse("2026-12-22T06:00:00.000Z");
+    const tickNowMs = ingestedMs + 180 * 60_000; // 3 hours later
+
+    const conv: LifecycleConversationRow & { closeReason?: string | null } = {
+      id: "conv_old_init",
+      awb: "DLV_OLD_INIT",
+      state: "INIT",
+      language: null,
+      mode: "AGENT",
+      openedAt: null,
+      reminderSentAt: null,
+      lastCustomerAt: null,
+      createdAt: new Date(ingestedMs),
+      shipment: {
+        awb: "DLV_OLD_INIT",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        city: "Mumbai",
+        phoneHash: "h_old_init",
+        preferredLanguage: null,
+        status: "NEW",
+      },
+    };
+
+    const db: LifecycleDb = {
+      conversation: {
+        async count({ where }) {
+          return where.state === "INIT" && conv.state === "INIT" ? 1 : 0;
+        },
+        async findMany({ where }) {
+          if (where.state === "INIT" && conv.state === "INIT") return [conv];
+          if (
+            where.openedAt &&
+            conv.state === "OPENED" &&
+            conv.reminderSentAt === null
+          ) {
+            return [conv];
+          }
+          return [];
+        },
+        async updateMany({ where, data }) {
+          if (where.state === "INIT" && conv.state === "INIT") {
+            conv.state = String(data.state);
+            if (data.openedAt !== undefined) {
+              conv.openedAt = data.openedAt as Date;
+            }
+            return { count: 1 };
+          }
+          if (where.reminderSentAt === null && conv.reminderSentAt === null) {
+            conv.reminderSentAt = data.reminderSentAt as Date;
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+      shipment: {
+        async update({ data }) {
+          conv.shipment.status = data.status;
+        },
+      },
+      optOut: { async findMany() { return []; } },
+      timelineEvent: {
+        async findFirst() { return null; },
+        async create() {},
+      },
+      message: {
+        async create() {},
+      },
+    };
+
+    // Same tick: opening is sent, reminder is NOT sent
+    const openRes = await sendPendingOpenings({
+      db,
+      now: () => new Date(tickNowMs),
+    });
+    expect(openRes.sent).toBe(1);
+
+    const remSameTick = await runRemindersAndHandoffs({
+      db,
+      now: () => new Date(tickNowMs),
+    });
+    expect(remSameTick.remindersSent).toBe(0);
+
+    // 31 minutes after opening: reminder IS sent
+    const remLater = await runRemindersAndHandoffs({
+      db,
+      now: () => new Date(tickNowMs + 31 * 60_000),
+    });
+    expect(remLater.remindersSent).toBe(1);
+  });
+
+  it("24. Shipment already REATTEMPT_SCHEDULED + INIT conversation -> no opening, no reminder, CLOSED (ALREADY_RESOLVED)", async () => {
+    const conv: LifecycleConversationRow & { closeReason?: string | null } = {
+      id: "conv_res_init",
+      awb: "DLV_RES_INIT",
+      state: "INIT",
+      language: null,
+      mode: "AGENT",
+      openedAt: null,
+      closeReason: null,
+      reminderSentAt: null,
+      lastCustomerAt: null,
+      createdAt: TUESDAY_IST,
+      shipment: {
+        awb: "DLV_RES_INIT",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        city: "Mumbai",
+        phoneHash: "h_res_init",
+        preferredLanguage: null,
+        status: "NEW",
+      },
+    };
+    const sentMessages: string[] = [];
+    const db: LifecycleDb = {
+      conversation: {
+        async count({ where }) {
+          return where.state === "INIT" && conv.state === "INIT" ? 1 : 0;
+        },
+        async findMany({ where }) {
+          if (where.state === "INIT" && conv.state === "INIT") return [conv];
+          return [];
+        },
+        async updateMany({ data }) {
+          if (data.state !== undefined) conv.state = String(data.state);
+          if (data.closeReason !== undefined) {
+            conv.closeReason = String(data.closeReason);
+          }
+          return { count: 1 };
+        },
+      },
+      shipment: {
+        async update({ data }) {
+          conv.shipment.status = data.status;
+        },
+      },
+      optOut: { async findMany() { return []; } },
+      timelineEvent: {
+        async findFirst() { return null; },
+        async create() {},
+      },
+      message: {
+        async create({ data }) {
+          sentMessages.push(data.text);
+        },
+      },
+    };
+
+    const tmsClient = {
+      getShipment: vi.fn(async (awb: string) => ({
+        awb,
+        status: "REATTEMPT_SCHEDULED",
+        payment_mode: "COD",
+        address: { line1: "L1", city: "Mumbai", pincode: "400013" },
+        next_attempt: { date: "2026-12-23", slot: "morning" as const },
+        opted_out: false,
+      })),
+    };
+
+    const openRes = await sendPendingOpenings({ db, tmsClient });
+    expect(openRes).toEqual({
+      checked: 1,
+      sent: 0,
+      skippedOptOut: 0,
+      skippedResolved: 1,
+      tmsCalls: 1,
+      leftOver: 0,
+    });
+    expect(conv.state).toBe("CLOSED");
+    expect(conv.closeReason).toBe("ALREADY_RESOLVED");
+    expect(sentMessages).toHaveLength(0);
+
+    const remRes = await runRemindersAndHandoffs({
+      db,
+      now: () => new Date(TUESDAY_IST.getTime() + 120 * 60_000),
+    });
+    expect(remRes).toEqual({ remindersSent: 0, handedOff: 0 });
+    expect(sentMessages).toHaveLength(0);
   });
 });

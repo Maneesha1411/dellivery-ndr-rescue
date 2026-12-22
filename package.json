@@ -9,7 +9,12 @@
     "postinstall": "prisma generate",
     "lint": "eslint",
     "typecheck": "next typegen && tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "tick": "tsx --env-file=.env scripts/run-tick.ts",
+    "smoke:tms": "tsx --env-file=.env scripts/smoke-tms.ts",
+    "smoke:understand": "tsx --env-file=.env scripts/smoke-understand.ts",
+    "smoke:conversation": "tsx --env-file=.env scripts/smoke-conversation.ts",
+    "explore:tms": "tsx --env-file=.env scripts/explore-tms.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",

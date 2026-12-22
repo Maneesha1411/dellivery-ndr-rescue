@@ -245,4 +245,54 @@ describe("runIntake", () => {
     expect(shipment?.addressLine1).toBe("Updated Line 1");
     expect(db.conversations).toEqual([{ awb: "AWB1", state: "CONFIRMED" }]);
   });
+
+  it("per-page log created and updated counts sum to the summary totals", async () => {
+    const db = createFakeDb();
+    // Pre-seed page 1 (2 items)
+    for (const awb of ["AWB1", "AWB2"]) {
+      db.shipments.set(awb, { awb, status: "NEW" });
+    }
+
+    const pages: Record<number, string[]> = {
+      1: ["AWB1", "AWB2"],
+      2: ["AWB3", "AWB4", "AWB5"],
+      3: ["AWB6", "AWB7"],
+    };
+
+    const client: IntakeClient = {
+      async listNdrPage(page) {
+        const awbs = pages[page] ?? [];
+        return {
+          data: awbs.map(makeNdr),
+          page,
+          per_page: 3,
+          total: 7,
+          next_page: page < 3 ? page + 1 : null,
+        };
+      },
+    };
+
+    const logs: string[] = [];
+    const result = await runIntake({
+      client,
+      db,
+      maxPages: 5,
+      perPage: 3,
+      log: (msg) => logs.push(msg),
+    });
+
+    expect(result.created).toBe(5);
+    expect(result.updated).toBe(2);
+
+    let sumCreated = 0;
+    let sumUpdated = 0;
+    for (const line of logs) {
+      const m = /created=(\d+)\s+updated=(\d+)/.exec(line);
+      expect(m).not.toBeNull();
+      sumCreated += Number(m![1]);
+      sumUpdated += Number(m![2]);
+    }
+    expect(sumCreated).toBe(result.created);
+    expect(sumUpdated).toBe(result.updated);
+  });
 });

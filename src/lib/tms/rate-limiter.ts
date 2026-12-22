@@ -1,7 +1,12 @@
 import type { PrismaClient } from "@/generated/prisma/client";
 
+export type RateLimitPriority = "interactive" | "background";
+
 export interface TmsRateLimiter {
-  acquire(keyHash: string): Promise<void>;
+  acquire(
+    keyHash: string,
+    options?: { priority?: RateLimitPriority },
+  ): Promise<boolean>;
   notifyRateLimited(keyHash: string, retryAfterMs: number): Promise<void>;
 }
 
@@ -13,6 +18,7 @@ interface BucketState {
 
 const DEFAULT_CAPACITY = 30;
 const DEFAULT_WINDOW_MS = 60_000;
+const BACKGROUND_RESERVED_TOKENS = 10;
 
 export class InMemoryTmsRateLimiter implements TmsRateLimiter {
   private readonly buckets = new Map<string, BucketState>();
@@ -56,20 +62,38 @@ export class InMemoryTmsRateLimiter implements TmsRateLimiter {
     state.lastRefillAt = currentMs;
   }
 
-  async acquire(keyHash: string): Promise<void> {
+  async acquire(
+    keyHash: string,
+    options?: { priority?: RateLimitPriority },
+  ): Promise<boolean> {
+    const priority = options?.priority ?? "interactive";
+
     while (true) {
       const currentMs = this.now();
       const state = this.getOrCreate(keyHash, currentMs);
 
       if (state.blockedUntil > currentMs) {
+        if (priority === "background") {
+          return false;
+        }
         await this.sleep(state.blockedUntil - currentMs);
         continue;
       }
 
       this.refill(state, currentMs);
+
+      if (priority === "background") {
+        // Reserve BACKGROUND_RESERVED_TOKENS (10) for interactive customer turns
+        if (state.tokens - 1 < BACKGROUND_RESERVED_TOKENS) {
+          return false;
+        }
+        state.tokens -= 1;
+        return true;
+      }
+
       if (state.tokens >= 1) {
         state.tokens -= 1;
-        return;
+        return true;
       }
 
       const ratePerMs = this.capacity / this.windowMs;
@@ -119,7 +143,11 @@ export class PostgresTmsRateLimiter implements TmsRateLimiter {
       ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
-  async acquire(keyHash: string): Promise<void> {
+  async acquire(
+    keyHash: string,
+    options?: { priority?: RateLimitPriority },
+  ): Promise<boolean> {
+    const priority = options?.priority ?? "interactive";
     const ratePerSecond = this.capacity / this.windowSeconds;
 
     while (true) {
@@ -158,7 +186,10 @@ export class PostgresTmsRateLimiter implements TmsRateLimiter {
           Number(row.tokens) + elapsedSec * ratePerSecond,
         );
 
-        if (refilled >= 1) {
+        const requiredTokens =
+          priority === "background" ? BACKGROUND_RESERVED_TOKENS + 1 : 1;
+
+        if (refilled >= requiredTokens) {
           await tx.$executeRaw`
             UPDATE rate_limit_buckets
             SET tokens = ${refilled - 1}, last_refill_at = NOW()
@@ -172,7 +203,11 @@ export class PostgresTmsRateLimiter implements TmsRateLimiter {
       });
 
       if (result.acquired) {
-        return;
+        return true;
+      }
+
+      if (priority === "background") {
+        return false;
       }
 
       await this.sleep(result.waitMs);

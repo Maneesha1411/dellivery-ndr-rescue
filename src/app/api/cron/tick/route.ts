@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
+import { runCronTick } from "@/lib/cron-tick";
 import { prisma } from "@/lib/db/prisma";
-import { runIntake } from "@/lib/intake";
-import { createPrismaOutboxRunnerDb, runOutbox } from "@/lib/outbox/outbox";
+import type { LifecycleDb } from "@/lib/lifecycle";
+import { createPrismaOutboxRunnerDb } from "@/lib/outbox/outbox";
 import { createTmsClient } from "@/lib/tms/client";
 import { PostgresTmsRateLimiter } from "@/lib/tms/rate-limiter";
 
@@ -25,19 +26,22 @@ async function handleTick(req: Request) {
     );
   }
 
-  const client = createTmsClient({
+  const backgroundClient = createTmsClient({
     baseUrl,
     apiKey,
+    priority: "background",
     rateLimiter: new PostgresTmsRateLimiter(prisma),
   });
 
-  const intake = await runIntake({ client, db: prisma });
-  const outbox = await runOutbox({
-    db: createPrismaOutboxRunnerDb(prisma),
-    tmsClient: client,
+  const summary = await runCronTick({
+    intakeClient: backgroundClient,
+    intakeDb: prisma,
+    lifecycleDb: prisma as unknown as LifecycleDb,
+    outboxDb: createPrismaOutboxRunnerDb(prisma),
+    tmsClient: backgroundClient,
   });
 
-  return NextResponse.json({ ok: true, intake, outbox });
+  return NextResponse.json(summary);
 }
 
 export async function GET(req: Request) {

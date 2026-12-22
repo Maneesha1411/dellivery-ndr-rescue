@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { TmsNoCapacityError } from "@/lib/tms/client";
 import type { TmsNdrEvent, TmsNdrListResponse } from "@/lib/tms/types";
 
 export interface IntakeClient {
@@ -95,6 +96,7 @@ export interface RunIntakeOptions {
   cursorId?: string;
   tmsKeyRef?: string | null;
   log?: (message: string) => void;
+  hasBudget?: () => boolean;
 }
 
 export interface RunIntakeResult {
@@ -106,6 +108,7 @@ export interface RunIntakeResult {
   created: number;
   updated: number;
   durationMs: number;
+  stoppedReason?: "capacity" | "time";
 }
 
 export function hashPhone(phone: string): string {
@@ -144,6 +147,7 @@ export async function runIntake(
     cursorId = "default",
     tmsKeyRef = null,
     log = (msg) => console.log(msg),
+    hasBudget = () => true,
   } = options;
 
   const totalStartMs = Date.now();
@@ -154,14 +158,29 @@ export async function runIntake(
   let page: number | null = startPage;
   let pagesRead = 0;
   let lastPageRead = startPage;
-  let nextCursorPage = 1;
+  let nextCursorPage = storedPage;
   let fetched = 0;
   let created = 0;
   let updated = 0;
+  let stoppedReason: "capacity" | "time" | undefined;
 
   while (page !== null && pagesRead < maxPages) {
+    if (!hasBudget()) {
+      stoppedReason = "time";
+      break;
+    }
+
     const pageStartMs = Date.now();
-    const res = await client.listNdrPage(page, perPage);
+    let res: TmsNdrListResponse;
+    try {
+      res = await client.listNdrPage(page, perPage);
+    } catch (err) {
+      if (err instanceof TmsNoCapacityError) {
+        stoppedReason = "capacity";
+        break;
+      }
+      throw err;
+    }
     pagesRead += 1;
     lastPageRead = page;
     fetched += res.data.length;
@@ -349,5 +368,6 @@ export async function runIntake(
     created,
     updated,
     durationMs: Date.now() - totalStartMs,
+    ...(stoppedReason ? { stoppedReason } : {}),
   };
 }
