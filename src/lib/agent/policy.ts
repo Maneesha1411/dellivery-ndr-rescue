@@ -1,0 +1,771 @@
+import type { Language } from "./language";
+import {
+  formatSlot,
+  getOptionsTemplateKey,
+  renderTemplate,
+  type TemplateVars,
+} from "./templates";
+import type { Intent } from "./understand";
+
+export type PolicyState =
+  | "OPENED"
+  | "COLLECTING"
+  | "CONFIRMING"
+  | "DONE"
+  | "CLOSED"
+  | "HANDED_TO_OPS"
+  | "OPTED_OUT";
+
+export type AllowedAction = "reattempt" | "address" | "prepaid" | "rto";
+
+export interface PolicyAddressSlots {
+  line1?: string;
+  landmark?: string;
+  pincode?: string;
+}
+
+export interface PolicySlots {
+  pendingAction?: AllowedAction;
+  date?: string;
+  slot?: "morning" | "afternoon" | "evening";
+  address?: PolicyAddressSlots;
+  rtoReason?: string;
+  unclearCount?: number;
+  expectingField?: "slot" | "line1" | "landmark" | "pincode";
+}
+
+export interface PolicyConversation {
+  state: PolicyState;
+  language: Language;
+  mode: "AGENT" | "HUMAN";
+  slots: PolicySlots;
+}
+
+export interface PolicyShipment {
+  awb: string;
+  brand: string;
+  reasonCode: string;
+  status: string;
+  city?: string;
+}
+
+export interface PolicyOutboxAction {
+  action: "reattempt" | "address" | "payment-mode" | "rto" | "opt-out";
+  payload: Record<string, unknown>;
+}
+
+export interface PolicyTimelineEvent {
+  type: string;
+  data: Record<string, unknown>;
+}
+
+export interface PolicyContext {
+  pincodeUsable?: boolean;
+  opsContact?: string;
+  allowedActions?: AllowedAction[];
+  rawText?: string;
+  paymentLink?: string | null;
+}
+
+export interface PolicyPendingWrite {
+  templateKey: "done_reattempt" | "done_address" | "done_prepaid" | "done_return";
+  vars: TemplateVars;
+}
+
+export interface PolicyStepResult {
+  newState: PolicyState;
+  newSlots: PolicySlots;
+  replies: string[];
+  outboxActions: PolicyOutboxAction[];
+  timelineEvents: PolicyTimelineEvent[];
+  pendingWrite?: PolicyPendingWrite;
+}
+
+function toIstCalendar(now: Date, offsetDays = 0): {
+  date: string;
+  weekday: number;
+} {
+  const istMs =
+    now.getTime() + 5.5 * 60 * 60 * 1000 + offsetDays * 24 * 60 * 60 * 1000;
+  const d = new Date(istMs);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return {
+    date: `${year}-${month}-${day}`,
+    weekday: d.getUTCDay(), // 0 = Sunday
+  };
+}
+
+function findNextValidIstDate(now: Date, preferredOffset = 1): string {
+  const start = Math.min(Math.max(0, preferredOffset), 3);
+  for (let offset = start; offset <= 3; offset++) {
+    const cal = toIstCalendar(now, offset);
+    if (cal.weekday !== 0) {
+      return cal.date;
+    }
+  }
+  for (let offset = 1; offset <= 3; offset++) {
+    const cal = toIstCalendar(now, offset);
+    if (cal.weekday !== 0) {
+      return cal.date;
+    }
+  }
+  return toIstCalendar(now, 1).date;
+}
+
+function isActionAllowed(
+  action: AllowedAction,
+  context?: PolicyContext,
+): boolean {
+  if (!context?.allowedActions) return true;
+  return context.allowedActions.includes(action);
+}
+
+/**
+ * Pure state-machine transition for one customer turn. Zero I/O.
+ */
+export function step(
+  conversation: PolicyConversation,
+  shipment: PolicyShipment,
+  intent: Intent,
+  now: Date,
+  context?: PolicyContext,
+): PolicyStepResult {
+  const lang = conversation.language;
+  const opsContact = context?.opsContact ?? "NDR Support Desk";
+  const slots: PolicySlots = {
+    ...conversation.slots,
+    ...(conversation.slots.address
+      ? { address: { ...conversation.slots.address } }
+      : {}),
+  };
+
+  // Rule 1: Opted out or mode HUMAN (or already terminal) -> no replies at all
+  if (
+    conversation.state === "OPTED_OUT" ||
+    shipment.status === "OPTED_OUT" ||
+    conversation.mode === "HUMAN" ||
+    conversation.state === "DONE" ||
+    conversation.state === "CLOSED" ||
+    conversation.state === "HANDED_TO_OPS"
+  ) {
+    return {
+      newState: conversation.state,
+      newSlots: slots,
+      replies: [],
+      outboxActions: [],
+      timelineEvents: [],
+    };
+  }
+
+  // Rule 2: Abuse -> polite closing with ops contact, no TMS write, CLOSED, flag for ops
+  if (intent.type === "abuse") {
+    return {
+      newState: "CLOSED",
+      newSlots: { ...slots, unclearCount: 0 },
+      replies: [
+        renderTemplate("close_politely", lang, {
+          brand: shipment.brand,
+          opsContact,
+        }),
+      ],
+      outboxActions: [],
+      timelineEvents: [
+        { type: "ABUSE_CLOSED", data: { flaggedForOps: true } },
+      ],
+    };
+  }
+
+  // Rule 3: Opt-out -> queue opt-out action, ONE confirmation, OPTED_OUT
+  if (intent.type === "opt_out") {
+    return {
+      newState: "OPTED_OUT",
+      newSlots: { ...slots, unclearCount: 0 },
+      replies: [renderTemplate("opt_out_confirm", lang)],
+      outboxActions: [{ action: "opt-out", payload: {} }],
+      timelineEvents: [{ type: "OPTED_OUT", data: {} }],
+    };
+  }
+
+  // Rule 4: Discount or refund -> never promise, offer re-attempt or return
+  if (intent.type === "discount_or_refund") {
+    return {
+      newState: conversation.state === "OPENED" ? "COLLECTING" : conversation.state,
+      newSlots: { ...slots, unclearCount: 0 },
+      replies: [renderTemplate("no_promise", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents: [{ type: "NO_PROMISE_GUARDRAIL", data: {} }],
+    };
+  }
+
+  // Rule 5: Off-topic -> steer back to delivery in one line
+  if (intent.type === "off_topic") {
+    return {
+      newState: conversation.state === "OPENED" ? "COLLECTING" : conversation.state,
+      newSlots: { ...slots, unclearCount: 0 },
+      replies: [
+        renderTemplate("off_topic_redirect", lang, { brand: shipment.brand }),
+      ],
+      outboxActions: [],
+      timelineEvents: [],
+    };
+  }
+
+  // Rule 10: Confirmation handling
+  if (intent.type === "confirm_yes" || intent.type === "confirm_no") {
+    if (conversation.state !== "CONFIRMING") {
+      return {
+        newState: conversation.state === "OPENED" ? "COLLECTING" : conversation.state,
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [
+          renderTemplate(getOptionsTemplateKey(shipment.reasonCode), lang, {
+            brand: shipment.brand,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [],
+      };
+    }
+
+    if (intent.type === "confirm_no") {
+      return {
+        newState: "COLLECTING",
+        newSlots: {
+          unclearCount: 0,
+          ...(slots.address ? { address: slots.address } : {}),
+        },
+        replies: [
+          renderTemplate(getOptionsTemplateKey(shipment.reasonCode), lang, {
+            brand: shipment.brand,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [{ type: "CONFIRMATION_DECLINED", data: {} }],
+      };
+    }
+
+    // confirm_yes in CONFIRMING -> queue exactly one outbox action with a pendingWrite marker (no done_* reply yet)
+    const pending = slots.pendingAction;
+    if (pending === "reattempt" && slots.date && slots.slot) {
+      return {
+        newState: "DONE",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [],
+        outboxActions: [
+          {
+            action: "reattempt",
+            payload: { date: slots.date, slot: slots.slot },
+          },
+        ],
+        timelineEvents: [
+          {
+            type: "ACTION_CONFIRMED",
+            data: { action: "reattempt", date: slots.date, slot: slots.slot },
+          },
+        ],
+        pendingWrite: {
+          templateKey: "done_reattempt",
+          vars: {
+            brand: shipment.brand,
+            date: slots.date,
+            slot: formatSlot(slots.slot, lang),
+          },
+        },
+      };
+    }
+
+    if (
+      pending === "address" &&
+      slots.address?.line1 &&
+      slots.address?.landmark &&
+      slots.address?.pincode
+    ) {
+      const addr = slots.address;
+      return {
+        newState: "DONE",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [],
+        outboxActions: [
+          {
+            action: "address",
+            payload: {
+              line1: addr.line1,
+              landmark: addr.landmark,
+              pincode: addr.pincode,
+            },
+          },
+        ],
+        timelineEvents: [
+          {
+            type: "ACTION_CONFIRMED",
+            data: { action: "address", pincode: addr.pincode },
+          },
+        ],
+        pendingWrite: {
+          templateKey: "done_address",
+          vars: {
+            brand: shipment.brand,
+            line1: addr.line1,
+            landmark: addr.landmark,
+            pincode: addr.pincode,
+          },
+        },
+      };
+    }
+
+    if (pending === "prepaid") {
+      return {
+        newState: "DONE",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [],
+        outboxActions: [
+          {
+            action: "payment-mode",
+            payload: { mode: "prepaid" },
+          },
+        ],
+        timelineEvents: [
+          { type: "ACTION_CONFIRMED", data: { action: "payment-mode" } },
+        ],
+        pendingWrite: {
+          templateKey: "done_prepaid",
+          vars: {
+            brand: shipment.brand,
+          },
+        },
+      };
+    }
+
+    if (pending === "rto") {
+      const reason = slots.rtoReason ?? "CUSTOMER_REFUSED";
+      return {
+        newState: "DONE",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [],
+        outboxActions: [{ action: "rto", payload: { reason } }],
+        timelineEvents: [
+          { type: "ACTION_CONFIRMED", data: { action: "rto", reason } },
+        ],
+        pendingWrite: {
+          templateKey: "done_return",
+          vars: { brand: shipment.brand },
+        },
+      };
+    }
+  }
+
+  // Handle step-by-step plain text answer while collecting address fields
+  if (
+    conversation.state === "COLLECTING" &&
+    slots.pendingAction === "address" &&
+    intent.type === "unclear" &&
+    context?.rawText &&
+    context.rawText.trim().length > 0 &&
+    (slots.expectingField === "line1" || slots.expectingField === "landmark")
+  ) {
+    const raw = context.rawText.trim();
+    const addr: PolicyAddressSlots = { ...(slots.address ?? {}) };
+    if (slots.expectingField === "line1") {
+      addr.line1 = raw;
+    } else {
+      addr.landmark = raw;
+    }
+    return continueAddressFlow(lang, shipment, slots, addr, context);
+  }
+
+  // Rule 6: Reschedule
+  if (intent.type === "reschedule") {
+    if (!isActionAllowed("reattempt", context)) {
+      return {
+        newState: "HANDED_TO_OPS",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [
+          renderTemplate("handoff_to_ops", lang, {
+            brand: shipment.brand,
+            opsContact,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [
+          { type: "ACTION_NOT_ALLOWED", data: { action: "reattempt" } },
+        ],
+      };
+    }
+
+    const updatedSlot = intent.slot ?? slots.slot;
+    let updatedDate = slots.date;
+
+    if (intent.dayOffset !== undefined) {
+      const target = toIstCalendar(now, intent.dayOffset);
+      if (intent.dayOffset > 3 || target.weekday === 0) {
+        const nextValid = findNextValidIstDate(now, 1);
+        const effectiveSlot = updatedSlot ?? "morning";
+        return {
+          newState: "COLLECTING",
+          newSlots: {
+            ...slots,
+            pendingAction: "reattempt",
+            ...(updatedSlot ? { slot: updatedSlot } : {}),
+            date: undefined,
+            unclearCount: 0,
+          },
+          replies: [
+            renderTemplate("invalid_date", lang, {
+              brand: shipment.brand,
+              date: nextValid,
+              slot: formatSlot(effectiveSlot, lang),
+            }),
+          ],
+          outboxActions: [],
+          timelineEvents: [
+            {
+              type: "DATE_REJECTED",
+              data: {
+                dayOffset: intent.dayOffset,
+                reason: target.weekday === 0 ? "SUNDAY" : "OUT_OF_RANGE",
+              },
+            },
+          ],
+        };
+      }
+      updatedDate = target.date;
+    }
+
+    if (updatedDate && updatedSlot) {
+      return {
+        newState: "CONFIRMING",
+        newSlots: {
+          ...slots,
+          pendingAction: "reattempt",
+          date: updatedDate,
+          slot: updatedSlot,
+          expectingField: undefined,
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("confirm_reattempt", lang, {
+            brand: shipment.brand,
+            date: updatedDate,
+            slot: formatSlot(updatedSlot, lang),
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [],
+      };
+    }
+
+    if (updatedDate && !updatedSlot) {
+      return {
+        newState: "COLLECTING",
+        newSlots: {
+          ...slots,
+          pendingAction: "reattempt",
+          date: updatedDate,
+          expectingField: "slot",
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("ask_slot", lang, {
+            brand: shipment.brand,
+            date: updatedDate,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [],
+      };
+    }
+
+    // Only slot was given, no date yet
+    const nextValid = findNextValidIstDate(now, 1);
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction: "reattempt",
+        ...(updatedSlot ? { slot: updatedSlot } : {}),
+        unclearCount: 0,
+      },
+      replies: [
+        renderTemplate("invalid_date", lang, {
+          brand: shipment.brand,
+          date: nextValid,
+          slot: formatSlot(updatedSlot ?? "morning", lang),
+        }),
+      ],
+      outboxActions: [],
+      timelineEvents: [],
+    };
+  }
+
+  // Rule 7: Address
+  if (intent.type === "address") {
+    if (!isActionAllowed("address", context)) {
+      return {
+        newState: "HANDED_TO_OPS",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [
+          renderTemplate("handoff_to_ops", lang, {
+            brand: shipment.brand,
+            opsContact,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [
+          { type: "ACTION_NOT_ALLOWED", data: { action: "address" } },
+        ],
+      };
+    }
+
+    const mergedAddr: PolicyAddressSlots = {
+      ...(slots.address ?? {}),
+      ...(intent.address?.line1 ? { line1: intent.address.line1 } : {}),
+      ...(intent.address?.landmark
+        ? { landmark: intent.address.landmark }
+        : {}),
+      ...(intent.address?.pincode ? { pincode: intent.address.pincode } : {}),
+    };
+
+    return continueAddressFlow(lang, shipment, slots, mergedAddr, context);
+  }
+
+  // Rule 8: Pay online
+  if (intent.type === "pay_online") {
+    if (!isActionAllowed("prepaid", context)) {
+      return {
+        newState: "HANDED_TO_OPS",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [
+          renderTemplate("handoff_to_ops", lang, {
+            brand: shipment.brand,
+            opsContact,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [
+          { type: "ACTION_NOT_ALLOWED", data: { action: "prepaid" } },
+        ],
+      };
+    }
+
+    return {
+      newState: "CONFIRMING",
+      newSlots: {
+        ...slots,
+        pendingAction: "prepaid",
+        unclearCount: 0,
+      },
+      replies: [renderTemplate("confirm_prepaid", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents: [],
+    };
+  }
+
+  // Rule 9: Return / Not ordered
+  if (intent.type === "return" || intent.type === "not_ordered") {
+    const rtoReason =
+      intent.type === "not_ordered"
+        ? "CUSTOMER_NEVER_ORDERED"
+        : "CUSTOMER_NO_LONGER_WANTS";
+    return {
+      newState: "CONFIRMING",
+      newSlots: {
+        ...slots,
+        pendingAction: "rto",
+        rtoReason,
+        unclearCount: 0,
+      },
+      replies: [renderTemplate("confirm_return", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents: [],
+    };
+  }
+
+  // Rule 11: Unclear -> 2 in a row hands to ops politely
+  const nextUnclear = (slots.unclearCount ?? 0) + 1;
+  if (nextUnclear >= 2) {
+    return {
+      newState: "HANDED_TO_OPS",
+      newSlots: { ...slots, unclearCount: nextUnclear },
+      replies: [
+        renderTemplate("handoff_to_ops", lang, {
+          brand: shipment.brand,
+          opsContact,
+        }),
+      ],
+      outboxActions: [],
+      timelineEvents: [
+        { type: "HANDED_TO_OPS", data: { reason: "TWO_UNCLEAR" } },
+      ],
+    };
+  }
+
+  return {
+    newState: conversation.state === "OPENED" ? "COLLECTING" : conversation.state,
+    newSlots: { ...slots, unclearCount: nextUnclear },
+    replies: [renderTemplate("unclear", lang, { brand: shipment.brand })],
+    outboxActions: [],
+    timelineEvents: [],
+  };
+}
+
+function continueAddressFlow(
+  lang: Language,
+  shipment: PolicyShipment,
+  slots: PolicySlots,
+  addr: PolicyAddressSlots,
+  context?: PolicyContext,
+): PolicyStepResult {
+  const timelineEvents: PolicyTimelineEvent[] = [];
+
+  if (addr.pincode !== undefined) {
+    if (!/^\d{6}$/.test(addr.pincode)) {
+      const badPin = addr.pincode;
+      const cleanedAddr = { ...addr };
+      delete cleanedAddr.pincode;
+      timelineEvents.push({
+        type: "PINCODE_REJECTED",
+        data: { pincode: badPin, reason: "INVALID_FORMAT" },
+      });
+      return {
+        newState: "COLLECTING",
+        newSlots: {
+          ...slots,
+          pendingAction: "address",
+          address: cleanedAddr,
+          expectingField: "pincode",
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("invalid_pincode", lang, {
+            brand: shipment.brand,
+            pincode: badPin,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents,
+      };
+    }
+
+    if (context?.pincodeUsable === false) {
+      const badPin = addr.pincode;
+      const cleanedAddr = { ...addr };
+      delete cleanedAddr.pincode;
+      timelineEvents.push({
+        type: "PINCODE_REJECTED",
+        data: { pincode: badPin, reason: "UNSERVICEABLE" },
+      });
+      return {
+        newState: "COLLECTING",
+        newSlots: {
+          ...slots,
+          pendingAction: "address",
+          address: cleanedAddr,
+          expectingField: "pincode",
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("unserviceable_pincode", lang, {
+            brand: shipment.brand,
+            pincode: badPin,
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents,
+      };
+    }
+
+    if (context?.pincodeUsable !== true) {
+      timelineEvents.push({
+        type: "PINCODE_CHECK_UNAVAILABLE",
+        data: { pincode: addr.pincode },
+      });
+      return {
+        newState: "HANDED_TO_OPS",
+        newSlots: {
+          ...slots,
+          pendingAction: "address",
+          address: addr,
+          unclearCount: 0,
+        },
+        replies: [
+          renderTemplate("handoff_to_ops", lang, {
+            brand: shipment.brand,
+            opsContact: context?.opsContact ?? "NDR Support Desk",
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents,
+      };
+    }
+  }
+
+  if (!addr.line1) {
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction: "address",
+        address: addr,
+        expectingField: "line1",
+        unclearCount: 0,
+      },
+      replies: [renderTemplate("ask_line1", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
+  if (!addr.landmark) {
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction: "address",
+        address: addr,
+        expectingField: "landmark",
+        unclearCount: 0,
+      },
+      replies: [renderTemplate("ask_landmark", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
+  if (!addr.pincode) {
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction: "address",
+        address: addr,
+        expectingField: "pincode",
+        unclearCount: 0,
+      },
+      replies: [renderTemplate("ask_pincode", lang, { brand: shipment.brand })],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
+  return {
+    newState: "CONFIRMING",
+    newSlots: {
+      ...slots,
+      pendingAction: "address",
+      address: addr,
+      expectingField: undefined,
+      unclearCount: 0,
+    },
+    replies: [
+      renderTemplate("confirm_address", lang, {
+        brand: shipment.brand,
+        line1: addr.line1,
+        landmark: addr.landmark,
+        pincode: addr.pincode,
+      }),
+    ],
+    outboxActions: [],
+    timelineEvents,
+  };
+}
