@@ -22,6 +22,7 @@ export type TemplateKey =
   | "ask_line1"
   | "ask_landmark"
   | "ask_pincode"
+  | "address_retry"
   | "invalid_pincode"
   | "unserviceable_pincode"
   | "invalid_date"
@@ -156,6 +157,13 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
     hinglish: "Kripya apna 6-digit delivery pincode batayein.",
     hi: "कृपया अपना 6 अंकों का डिलीवरी पिनकोड बताएं।",
     ta: "தயவுசெய்து உங்கள் 6 இலக்க டெலிவரி பின்கோடை அனுப்பவும்.",
+  },
+  address_retry: {
+    en: "That address looked a bit mixed up. Please send your house/flat number, landmark, and 6-digit pincode in one short message.",
+    hinglish:
+      "Address thoda uljha hua laga. Kripya apna house/flat number, landmark aur 6-digit pincode ek chhote message mein bhejein.",
+    hi: "पता थोड़ा अस्पष्ट लगा। कृपया अपना मकान/फ्लैट नंबर, लैंडमार्क और 6 अंकों का पिनकोड एक छोटे संदेश में भेजें।",
+    ta: "முகவரி சற்று குழப்பமாக உள்ளது. உங்கள் வீடு/பிளாட் எண், அடையாளம் மற்றும் 6 இலக்க பின்கோடை ஒரே சிறிய செய்தியில் அனுப்பவும்.",
   },
   invalid_pincode: {
     en: "That pincode ({pincode}) does not look like a valid 6-digit pincode. Please send a valid 6-digit pincode.",

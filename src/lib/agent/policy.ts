@@ -1021,6 +1021,40 @@ function continueAddressFlow(
     };
   }
 
+  // Sanity check before building any address read-back
+  const hasBadDigitsInLine1 = /\b\d{5,7}\b/.test(addr.line1);
+  const hasBadDigitsInLandmark = /\b\d{5,7}\b/.test(addr.landmark);
+  if (
+    addr.line1.length > 120 ||
+    addr.landmark.length > 60 ||
+    hasBadDigitsInLine1 ||
+    hasBadDigitsInLandmark
+  ) {
+    timelineEvents.push({
+      type: "ADDRESS_SANITY_REJECTED",
+      data: {
+        line1Length: addr.line1.length,
+        landmarkLength: addr.landmark.length,
+      },
+    });
+    return {
+      newState: "COLLECTING",
+      newSlots: {
+        ...slots,
+        pendingAction:
+          slots.date && slots.slot ? "address_and_reattempt" : "address",
+        address: undefined,
+        expectingField: undefined,
+        unclearCount: 0,
+      },
+      replies: [
+        renderTemplate("address_retry", lang, { brand: shipment.brand }),
+      ],
+      outboxActions: [],
+      timelineEvents,
+    };
+  }
+
   if (slots.date && slots.slot) {
     return {
       newState: "CONFIRMING",

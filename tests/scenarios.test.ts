@@ -986,4 +986,31 @@ describe("automated end-to-end conversation scenarios", () => {
       ],
     });
   });
+
+  it("17. Garbled address fails sanity check -> address_retry -> clean address gets normal read-back", async () => {
+    await runScenario({
+      name: "17. Garbled address sanity check",
+      ndr: {
+        reasonCode: "ADDRESS_ISSUE",
+        brand: "Plum",
+        paymentMode: "COD",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer:
+            "Flat 12, MG Road, near SBI ATM behind the very long landmark description that exceeds sixty characters easily, pincode 411021",
+          expectState: "COLLECTING",
+          expectTemplate: "address_retry",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "Flat 12, MG Road, near SBI ATM, pincode 411021",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_address",
+          expectTmsWrite: null,
+        },
+      ],
+    });
+  });
 });
