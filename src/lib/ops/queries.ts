@@ -1,3 +1,4 @@
+import { getBrandConfig } from "@/config/brands";
 import { prisma } from "@/lib/db/prisma";
 
 const REASON_LABELS: Record<string, string> = {
@@ -90,7 +91,7 @@ export async function getOpsListData(filters: OpsListFilters = {}) {
   ] = await Promise.all([
     prisma.shipment.count(),
     prisma.conversation.count({ where: { openedAt: { not: null } } }),
-    prisma.conversation.count({ where: { openedAt: null } }),
+    prisma.conversation.count({ where: { state: "INIT", mode: "AGENT" } }),
     prisma.conversation.count({
       where: { outcome: null, openedAt: { not: null } },
     }),
@@ -290,12 +291,16 @@ export async function getOpsConversationDetail(conversationId: string) {
     conv.shipment.phoneHash,
   );
 
+  const brandConfig = getBrandConfig(conv.shipment.brand);
+
   return {
     id: conv.id,
     awb: conv.awb,
     state: conv.state,
     mode: conv.mode,
     optedOut,
+    supportContact: brandConfig.supportContact,
+    allowedOutcomes: brandConfig.allowedOutcomes,
     language: conv.language,
     outcome: conv.outcome,
     closeReason: conv.closeReason,

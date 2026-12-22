@@ -1,3 +1,4 @@
+import { getBrandConfig } from "@/config/brands";
 import {
   enqueueOutboxAction,
   formatDoneMessage,
@@ -75,10 +76,12 @@ export async function handleTurn(
     now,
     tmsClient,
     db,
-    opsContact = "NDR Support Desk",
+    opsContact,
     allowedActions,
     rawText,
   } = options;
+  const resolvedOpsContact =
+    opsContact ?? getBrandConfig(shipment.brand).supportContact;
 
   const candidatePin = intent.address?.pincode;
   let pincodeUsable: boolean | undefined;
@@ -93,7 +96,7 @@ export async function handleTurn(
 
   const result = step(conversation, shipment, intent, now, {
     pincodeUsable,
-    opsContact,
+    opsContact: resolvedOpsContact,
     allowedActions,
     rawText,
   });
@@ -186,7 +189,7 @@ export async function handleTurn(
       replies: [
         renderTemplate("handoff_to_ops", conversation.language, {
           brand: shipment.brand,
-          opsContact,
+          opsContact: resolvedOpsContact,
         }),
       ],
       outboxActions: result.outboxActions,

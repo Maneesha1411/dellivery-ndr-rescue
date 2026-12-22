@@ -1,3 +1,4 @@
+import { getBrandConfig } from "@/config/brands";
 import type { Language } from "@/lib/agent/language";
 import { formatSlot, renderTemplate } from "@/lib/agent/templates";
 import type { PrismaClient } from "@/generated/prisma/client";
@@ -509,7 +510,7 @@ export async function runOutbox(
     db,
     tmsClient,
     awb,
-    opsContact = "NDR Support Desk",
+    opsContact,
     limit = 20,
     hasBudget = () => true,
   } = options;
@@ -600,7 +601,8 @@ export async function runOutbox(
             author: "AGENT",
             text: renderTemplate("handoff_to_ops", conversation.language, {
               brand: shipment.brand,
-              opsContact,
+              opsContact:
+                opsContact ?? getBrandConfig(shipment.brand).supportContact,
             }),
           },
         });

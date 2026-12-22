@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { getBrandConfig } from "@/config/brands";
 import { prisma } from "@/lib/db/prisma";
 import { resolveTmsKeyForShipment } from "@/lib/db/tms-keys";
 import { getOpsSession } from "@/lib/ops/auth";
@@ -77,6 +78,15 @@ export async function POST(
   ) {
     return NextResponse.json(
       { error: "Customer opted out - no manual actions" },
+      { status: 403 },
+    );
+  }
+  const brandConfig = getBrandConfig(conv.shipment.brand);
+  if (!brandConfig.allowedOutcomes.includes(parsed.data.action)) {
+    return NextResponse.json(
+      {
+        error: `Action "${parsed.data.action}" is not allowed for ${brandConfig.displayName}`,
+      },
       { status: 403 },
     );
   }

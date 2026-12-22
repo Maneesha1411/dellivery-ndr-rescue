@@ -1,5 +1,9 @@
+import { getBrandConfig } from "@/config/brands";
 import { openingLanguage, type Language } from "@/lib/agent/language";
-import { getOpeningTemplateKey, renderTemplate } from "@/lib/agent/templates";
+import {
+  renderOpeningMessage,
+  renderTemplate,
+} from "@/lib/agent/templates";
 import { TmsNoCapacityError } from "@/lib/tms/client";
 import type { TmsShipment } from "@/lib/tms/types";
 
@@ -281,10 +285,12 @@ export async function sendPendingOpenings(options: {
       preferredLanguage: conv.shipment.preferredLanguage,
       city: conv.shipment.city,
     });
-    const openingText = renderTemplate(
-      getOpeningTemplateKey(conv.shipment.reasonCode),
+    const brandConfig = getBrandConfig(conv.shipment.brand);
+    const openingText = renderOpeningMessage(
+      conv.shipment.reasonCode,
       lang,
-      { brand: conv.shipment.brand },
+      conv.shipment.brand,
+      brandConfig.allowedOutcomes,
     );
 
     const claimed = await db.conversation.updateMany({
@@ -355,7 +361,7 @@ export async function runRemindersAndHandoffs(options: {
     now = () => new Date(),
     reminderAfterMin = Number(process.env.REMINDER_AFTER_MIN) || 30,
     handoffAfterMin = Number(process.env.HANDOFF_AFTER_MIN) || 120,
-    opsContact = "NDR Support Desk",
+    opsContact,
   } = options;
 
   const currentNow = now();
@@ -393,7 +399,10 @@ export async function runRemindersAndHandoffs(options: {
 
   let remindersSent = 0;
   for (const conv of reminderCandidates) {
-    if (!conv.openedAt || conv.openedAt.getTime() > reminderCutoff.getTime()) {
+    const brandConfig = getBrandConfig(conv.shipment.brand);
+    const effReminderMin = brandConfig.reminderAfterMin ?? reminderAfterMin;
+    const effReminderCutoffMs = currentNow.getTime() - effReminderMin * 60_000;
+    if (!conv.openedAt || conv.openedAt.getTime() > effReminderCutoffMs) {
       continue;
     }
 
@@ -457,6 +466,16 @@ export async function runRemindersAndHandoffs(options: {
 
   let handedOff = 0;
   for (const conv of handoffCandidates) {
+    const brandConfig = getBrandConfig(conv.shipment.brand);
+    const effHandoffMin = brandConfig.handoffAfterMin ?? handoffAfterMin;
+    const effHandoffCutoffMs = currentNow.getTime() - effHandoffMin * 60_000;
+    if (
+      !conv.reminderSentAt ||
+      conv.reminderSentAt.getTime() > effHandoffCutoffMs
+    ) {
+      continue;
+    }
+
     const claimed = await db.conversation.updateMany({
       where: {
         id: conv.id,
@@ -483,7 +502,7 @@ export async function runRemindersAndHandoffs(options: {
         author: "AGENT",
         text: renderTemplate("handoff_to_ops", lang, {
           brand: conv.shipment.brand,
-          opsContact,
+          opsContact: opsContact ?? brandConfig.supportContact,
         }),
       },
     });

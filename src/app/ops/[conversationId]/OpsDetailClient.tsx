@@ -12,6 +12,8 @@ interface DetailData {
   state: string;
   mode: "AGENT" | "HUMAN";
   optedOut: boolean;
+  supportContact: string;
+  allowedOutcomes: Array<"reattempt" | "address" | "prepaid" | "rto">;
   language: string | null;
   outcome: string | null;
   closeReason: string | null;
@@ -407,6 +409,10 @@ export default function OpsDetailClient({
                   ? revealedPii.addressLine1
                   : detail.shipment.maskedAddress}
               </div>
+              <div className="col-span-2">
+                <span className="text-slate-500">Brand Support Contact:</span>{" "}
+                {detail.supportContact}
+              </div>
             </div>
           </div>
 
@@ -446,7 +452,11 @@ export default function OpsDetailClient({
               </select>
               <button
                 type="button"
-                disabled={detail.optedOut || busy}
+                disabled={
+                  detail.optedOut ||
+                  busy ||
+                  !detail.allowedOutcomes.includes("reattempt")
+                }
                 onClick={() =>
                   handleManualAction({
                     action: "reattempt",
@@ -463,7 +473,11 @@ export default function OpsDetailClient({
             <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
               <input
                 type="text"
-                disabled={detail.optedOut || busy}
+                disabled={
+                  detail.optedOut ||
+                  busy ||
+                  !detail.allowedOutcomes.includes("rto")
+                }
                 value={rtoReason}
                 onChange={(e) => setRtoReason(e.target.value)}
                 placeholder="RTO reason"
@@ -471,7 +485,11 @@ export default function OpsDetailClient({
               />
               <button
                 type="button"
-                disabled={detail.optedOut || busy}
+                disabled={
+                  detail.optedOut ||
+                  busy ||
+                  !detail.allowedOutcomes.includes("rto")
+                }
                 onClick={() =>
                   handleManualAction({ action: "rto", reason: rtoReason })
                 }
@@ -479,6 +497,11 @@ export default function OpsDetailClient({
               >
                 Mark RTO
               </button>
+              {!detail.allowedOutcomes.includes("rto") && (
+                <span className="text-[11px] text-slate-500">
+                  RTO disabled for this brand
+                </span>
+              )}
             </div>
           </div>
 

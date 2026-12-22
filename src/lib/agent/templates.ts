@@ -1,3 +1,4 @@
+import { BRAND_CONFIGS, type BrandOutcome } from "@/config/brands";
 import type { Language } from "./language";
 
 export type ReasonCode =
@@ -48,6 +49,7 @@ export type TemplateKey =
   | "booking_status_address"
   | "booking_status_prepaid"
   | "booking_status_rto"
+  | "outcome_not_available"
   | "unclear";
 
 export type TemplateVars = Partial<{
@@ -59,6 +61,7 @@ export type TemplateVars = Partial<{
   pincode: string;
   opsContact: string;
   paymentLink: string | null;
+  allowedOptions: string;
 }>;
 
 export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
@@ -342,6 +345,13 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
     hi: "आपका {brand} ऑर्डर वापसी के लिए दर्ज हो चुका है। यदि कुछ बदलना हो तो यहाँ लिखें।",
     ta: "உங்கள் {brand} ஆர்டர் திருப்பி அனுப்புவதற்காகப் பதிவாகியுள்ளது. மாற்றம் தேவைப்பட்டால் இங்கே பதில் அனுப்பவும்.",
   },
+  outcome_not_available: {
+    en: "That option is not available for {brand} via chat. Please choose from: {allowedOptions}.",
+    hinglish:
+      "Yeh option {brand} ke liye chat par available nahi hai. Kripya inmein se chunein: {allowedOptions}.",
+    hi: "यह विकल्प {brand} के लिए चैट पर उपलब्ध नहीं है। कृपया इनमें से चुनें: {allowedOptions}।",
+    ta: "{brand} ஆர்டருக்கு இந்த விருப்பம் அரட்டையில் கிடைக்காது. தயவுசெய்து இவற்றில் ஒன்றைத் தேர்ந்தெடுக்கவும்: {allowedOptions}.",
+  },
   unclear: {
     en: "Sorry, I did not catch that. Please let me know if you want a re-attempt (day and morning/afternoon/evening), an address update, online payment, or a return.",
     hinglish:
@@ -475,12 +485,123 @@ export function renderTemplate(
     line1: vars.line1 ?? "",
     landmark: vars.landmark ?? "",
     pincode: vars.pincode ?? "",
-    opsContact: vars.opsContact ?? "NDR Support Desk",
+    opsContact: vars.opsContact ?? BRAND_CONFIGS.default.supportContact,
     paymentLink: vars.paymentLink?.trim() ?? "",
+    allowedOptions: vars.allowedOptions ?? "",
   };
 
   for (const [k, v] of Object.entries(replacements)) {
     text = text.replaceAll(`{${k}}`, v);
   }
   return text;
+}
+
+const OUTCOME_LABELS: Record<BrandOutcome, Record<Language, string>> = {
+  reattempt: {
+    en: "schedule a re-attempt (day and morning/afternoon/evening)",
+    hinglish: "re-attempt schedule karein (din aur subah/dopahar/shaam)",
+    hi: "दोबारा डिलीवरी शेड्यूल करें (दिन और सुबह/दोपहर/शाम)",
+    ta: "மறு முயற்சி (நாள் மற்றும் காலை/மதியம்/மாலை)",
+  },
+  address: {
+    en: "update your delivery address",
+    hinglish: "delivery address update karein",
+    hi: "डिलीवरी पता अपडेट करें",
+    ta: "டெலிவரி முகவரியை மாற்றவும்",
+  },
+  prepaid: {
+    en: "pay online (prepaid)",
+    hinglish: "online payment (prepaid)",
+    hi: "ऑनलाइन भुगतान (प्रीपेड)",
+    ta: "ஆன்லைன் கட்டணம் (ப்ரீபெய்ட்)",
+  },
+  rto: {
+    en: "return the order",
+    hinglish: "order return karein",
+    hi: "ऑर्डर वापस करें",
+    ta: "ஆர்டரைத் திருப்பி அனுப்பவும்",
+  },
+};
+
+export function formatAllowedOptions(
+  allowedOutcomes: readonly BrandOutcome[],
+  language: Language,
+): string {
+  const unique = Array.from(new Set(allowedOutcomes));
+  const labels = unique.map((o) => OUTCOME_LABELS[o][language]);
+  if (labels.length === 0) return "";
+  if (labels.length === 1) return labels[0];
+  const joiner =
+    language === "en"
+      ? " or "
+      : language === "hinglish"
+        ? " ya "
+        : language === "hi"
+          ? " या "
+          : " அல்லது ";
+  return `${labels.slice(0, -1).join(", ")}${joiner}${labels[labels.length - 1]}`;
+}
+
+export function renderOpeningMessage(
+  reasonCode: string,
+  language: Language,
+  brand: string,
+  allowedOutcomes: readonly BrandOutcome[],
+): string {
+  const allowedSet = new Set(allowedOutcomes);
+  const allFour =
+    allowedSet.has("reattempt") &&
+    allowedSet.has("address") &&
+    allowedSet.has("prepaid") &&
+    allowedSet.has("rto");
+
+  if (allFour) {
+    return renderTemplate(getOpeningTemplateKey(reasonCode), language, {
+      brand,
+    });
+  }
+
+  // Filter options relevant to the reason code to only what the brand allows
+  let relevant: BrandOutcome[];
+  switch (reasonCode) {
+    case "ADDRESS_ISSUE":
+      relevant = (["address", "reattempt", "rto"] as BrandOutcome[]).filter((o) =>
+        allowedSet.has(o),
+      );
+      break;
+    case "COD_NOT_READY":
+      relevant = (["prepaid", "reattempt", "rto"] as BrandOutcome[]).filter((o) =>
+        allowedSet.has(o),
+      );
+      break;
+    case "CUSTOMER_REFUSED":
+      relevant = (["reattempt", "rto"] as BrandOutcome[]).filter((o) =>
+        allowedSet.has(o),
+      );
+      break;
+    case "FUTURE_DELIVERY_REQUESTED":
+      relevant = (["reattempt", "rto"] as BrandOutcome[]).filter((o) =>
+        allowedSet.has(o),
+      );
+      break;
+    default:
+      relevant = (["reattempt", "address", "rto"] as BrandOutcome[]).filter((o) =>
+        allowedSet.has(o),
+      );
+      break;
+  }
+
+  if (relevant.length === 0) {
+    relevant = [...allowedOutcomes];
+  }
+  const optionsText = formatAllowedOptions(relevant, language);
+
+  const prefix: Record<Language, string> = {
+    en: `Hi! Your ${brand} order could not be delivered. You can ${optionsText}. Reply STOP to opt out.`,
+    hinglish: `Namaste! Aapka ${brand} order deliver nahi ho paaya. Aap ${optionsText} chunte hain. Messages band karne ke liye STOP likhein.`,
+    hi: `नमस्ते! आपका ${brand} ऑर्डर डिलीवर नहीं हो पाया। आप ${optionsText} चुन सकते हैं। संदेश बंद करने के लिए STOP लिखें।`,
+    ta: `வணக்கம்! உங்கள் ${brand} ஆர்டர் டெலிவரி செய்யப்படவில்லை. நீங்கள் ${optionsText} தேர்வு செய்யலாம். நிறுத்த STOP என அனுப்புங்கள்.`,
+  };
+
+  return prefix[language];
 }

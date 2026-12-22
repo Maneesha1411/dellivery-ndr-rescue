@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@/generated/prisma/client";
+import { getBrandConfig } from "@/config/brands";
 import {
   resolveTmsKeyForShipment,
   upsertEncryptedTmsKey,
@@ -18,7 +19,7 @@ import {
   type Language,
 } from "./language";
 import { step, type PolicySlots, type PolicyState } from "./policy";
-import { getOpeningTemplateKey, renderTemplate } from "./templates";
+import { renderOpeningMessage, renderTemplate } from "./templates";
 import { understand } from "./understand";
 
 function getTmsBaseUrl(): string {
@@ -141,10 +142,12 @@ export async function startConversationForAwb(params: {
 
   if (existingActive) {
     if (existingActive.state === "INIT" && existingActive.messages.length === 0) {
-      const openingText = renderTemplate(
-        getOpeningTemplateKey(ndr.reason_code),
+      const brandConfig = getBrandConfig(ndr.brand);
+      const openingText = renderOpeningMessage(
+        ndr.reason_code,
         lang,
-        { brand: ndr.brand },
+        ndr.brand,
+        brandConfig.allowedOutcomes,
       );
 
       await prisma.$transaction(async (tx) => {
@@ -187,10 +190,12 @@ export async function startConversationForAwb(params: {
     };
   }
 
-  const openingText = renderTemplate(
-    getOpeningTemplateKey(ndr.reason_code),
+  const brandConfig = getBrandConfig(ndr.brand);
+  const openingText = renderOpeningMessage(
+    ndr.reason_code,
     lang,
-    { brand: ndr.brand },
+    ndr.brand,
+    brandConfig.allowedOutcomes,
   );
 
   const conv = await prisma.$transaction(async (tx) => {
@@ -247,7 +252,7 @@ export async function processCustomerMessage(params: {
     conversationId,
     text,
     now = new Date(),
-    opsContact = "NDR Support Desk",
+    opsContact: opsContactOverride,
   } = params;
 
   // 1. Pre-fetch outside any transaction for LLM understanding & pincode check
@@ -259,6 +264,8 @@ export async function processCustomerMessage(params: {
   if (!initialConv) {
     return { notFound: true, messages: [] };
   }
+  const opsContact =
+    opsContactOverride ?? getBrandConfig(initialConv.shipment.brand).supportContact;
 
   if (
     initialConv.state === "OPTED_OUT" ||

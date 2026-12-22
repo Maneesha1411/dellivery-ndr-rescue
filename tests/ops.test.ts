@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { getBrandConfig, validateBrandConfigs } from "@/config/brands";
 import { handleTurn } from "@/lib/agent/handle-turn";
 import {
   OPS_COOKIE_NAME,
@@ -228,5 +229,30 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
 
     expect(res.replies).toEqual([]);
     expect(res.outboxActions).toEqual([]);
+  });
+
+  it("validates brand configs at startup with clear brand + field error", () => {
+    expect(() =>
+      validateBrandConfigs({
+        default: {
+          displayName: "Default",
+          supportContact: "Care, care@dellivery.example",
+          allowedOutcomes: ["reattempt"],
+          maxReattemptDays: 3,
+        },
+        BadBrand: {
+          displayName: "BadBrand",
+          supportContact: "bad@gmail.com",
+          allowedOutcomes: ["reattempt"],
+          maxReattemptDays: 3,
+        },
+      }),
+    ).toThrow(/BadBrand.*supportContact/);
+    expect(getBrandConfig("Bombay Shaving Co").allowedOutcomes).toEqual([
+      "reattempt",
+      "address",
+      "prepaid",
+      "rto",
+    ]);
   });
 });

@@ -1,16 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
+import { getBrandConfig } from "@/config/brands";
 import { handleTurn, type HandleTurnDb } from "@/lib/agent/handle-turn";
 import {
   openingLanguage,
   resolveReplyLanguage,
   type Language,
 } from "@/lib/agent/language";
-import type { PolicySlots, PolicyState } from "@/lib/agent/policy";
+import {
+  step,
+  type AllowedAction,
+  type PolicySlots,
+  type PolicyState,
+} from "@/lib/agent/policy";
 import {
   TEMPLATES,
   formatDate,
   formatSlot,
   getOpeningTemplateKey,
+  renderOpeningMessage,
   renderTemplate,
   type TemplateKey,
 } from "@/lib/agent/templates";
@@ -65,6 +72,7 @@ interface Scenario {
     city: string;
   };
   tmsMode?: "ok" | "unavailable" | "lost_response";
+  allowedActions?: AllowedAction[];
   turns: ScenarioTurn[];
 }
 
@@ -375,6 +383,7 @@ async function runScenario(scenario: Scenario) {
       now: TUESDAY_IST,
       tmsClient,
       db,
+      allowedActions: scenario.allowedActions,
       rawText: turn.customer,
     });
 
@@ -1596,5 +1605,119 @@ describe("automated end-to-end conversation scenarios", () => {
         },
       ],
     });
+  });
+
+  it("27. Test-only brand config without RTO + 'return kar do' -> outcome_not_available, no rto write", async () => {
+    await runScenario({
+      name: "Test brand without RTO",
+      allowedActions: ["reattempt", "address", "prepaid"],
+      ndr: {
+        reasonCode: "CUSTOMER_REFUSED",
+        brand: "TestNoRtoBrand",
+        paymentMode: "COD",
+        preferredLanguage: "hinglish",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer: "nahi chahiye, return kar do",
+          expectState: "COLLECTING",
+          expectTemplate: "outcome_not_available",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+      ],
+    });
+  });
+
+  it("28. Test-only brand config without prepaid + COD 'online pay kar dunga' -> outcome_not_available, opening omits prepaid", async () => {
+    const testAllowed = ["reattempt", "address", "rto"] as const;
+    const opening = renderOpeningMessage(
+      "COD_NOT_READY",
+      "hinglish",
+      "TestBrandA",
+      testAllowed,
+    );
+    expect(opening.toLowerCase()).not.toContain("prepaid");
+    expect(opening.toLowerCase()).not.toContain("online");
+    expect(opening.toLowerCase()).toContain("re-attempt");
+
+    await runScenario({
+      name: "Test brand without prepaid",
+      allowedActions: [...testAllowed],
+      ndr: {
+        reasonCode: "COD_NOT_READY",
+        brand: "TestBrandA",
+        paymentMode: "COD",
+        preferredLanguage: "hinglish",
+        city: "Delhi",
+      },
+      turns: [
+        {
+          customer: "online pay kar dunga",
+          expectState: "COLLECTING",
+          expectTemplate: "outcome_not_available",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+      ],
+    });
+  });
+
+  it("29. Unknown brand falls back to default config", async () => {
+    const cfg = getBrandConfig("UnknownBrandXYZ");
+    expect(cfg.displayName).toBe("Dellivery Support");
+    expect(cfg.supportContact).toBe("Dellivery Care, support@dellivery.example");
+
+    await runScenario({
+      name: "Unknown brand uses default config",
+      ndr: {
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "UnknownBrandXYZ",
+        paymentMode: "COD",
+        preferredLanguage: "en",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer: "tomorrow morning",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_reattempt",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "Yes, correct",
+          expectState: "DONE",
+          expectTemplate: "done_reattempt",
+          expectLang: "en",
+          expectTmsWrite: {
+            action: "reattempt",
+            payloadMatch: { date: "2026-12-23", slot: "morning" },
+          },
+        },
+      ],
+    });
+  });
+
+  it("30. Support contact from brand config appears in handoff_to_ops message", async () => {
+    const stepRes = step(
+      {
+        state: "COLLECTING",
+        language: "en",
+        mode: "AGENT",
+        slots: { unclearCount: 1 },
+      },
+      {
+        awb: "DLV_BRAND_CONTACT",
+        brand: "Mamaearth",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        status: "IN_CONVERSATION",
+      },
+      { type: "unclear" },
+      TUESDAY_IST,
+    );
+    expect(stepRes.newState).toBe("HANDED_TO_OPS");
+    expect(stepRes.replies[0]).toContain("Mamaearth Care, care@mamaearth.example");
   });
 });

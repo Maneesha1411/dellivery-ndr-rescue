@@ -1,5 +1,7 @@
+import { getBrandConfig, type BrandOutcome } from "@/config/brands";
 import type { Language } from "./language";
 import {
+  formatAllowedOptions,
   formatSlot,
   getOptionsTemplateKey,
   renderTemplate,
@@ -102,15 +104,19 @@ function toIstCalendar(now: Date, offsetDays = 0): {
   };
 }
 
-function findNextValidIstDate(now: Date, preferredOffset = 1): string {
-  const start = Math.min(Math.max(0, preferredOffset), 3);
-  for (let offset = start; offset <= 3; offset++) {
+function findNextValidIstDate(
+  now: Date,
+  preferredOffset = 1,
+  maxDays = 3,
+): string {
+  const start = Math.min(Math.max(0, preferredOffset), maxDays);
+  for (let offset = start; offset <= maxDays; offset++) {
     const cal = toIstCalendar(now, offset);
     if (cal.weekday !== 0) {
       return cal.date;
     }
   }
-  for (let offset = 1; offset <= 3; offset++) {
+  for (let offset = 1; offset <= maxDays; offset++) {
     const cal = toIstCalendar(now, offset);
     if (cal.weekday !== 0) {
       return cal.date;
@@ -167,12 +173,15 @@ function renderBookingStatus(
   return renderTemplate("booking_status", lang, { brand });
 }
 
-function isActionAllowed(
-  action: AllowedAction,
+function isOutcomeAllowed(
+  action: BrandOutcome,
+  brandAllowed: readonly BrandOutcome[],
   context?: PolicyContext,
 ): boolean {
-  if (!context?.allowedActions) return true;
-  return context.allowedActions.includes(action);
+  if (context?.allowedActions) {
+    return context.allowedActions.includes(action);
+  }
+  return brandAllowed.includes(action);
 }
 
 /**
@@ -186,7 +195,14 @@ export function step(
   context?: PolicyContext,
 ): PolicyStepResult {
   const lang = conversation.language;
-  const opsContact = context?.opsContact ?? "NDR Support Desk";
+  const brandConfig = getBrandConfig(shipment.brand);
+  const opsContact = context?.opsContact ?? brandConfig.supportContact;
+  const effectiveAllowed: readonly BrandOutcome[] = context?.allowedActions
+    ? context.allowedActions.filter(
+        (a): a is BrandOutcome => a !== "address_and_reattempt",
+      )
+    : brandConfig.allowedOutcomes;
+  const maxDays = Math.min(3, brandConfig.maxReattemptDays);
   const slots: PolicySlots = {
     ...conversation.slots,
     ...(conversation.slots.address
@@ -571,19 +587,22 @@ export function step(
 
   // Rule 6: Reschedule
   if (intent.type === "reschedule") {
-    if (!isActionAllowed("reattempt", context)) {
+    if (!isOutcomeAllowed("reattempt", brandConfig.allowedOutcomes, context)) {
       return {
-        newState: "HANDED_TO_OPS",
+        newState: "COLLECTING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [
-          renderTemplate("handoff_to_ops", lang, {
+          renderTemplate("outcome_not_available", lang, {
             brand: shipment.brand,
-            opsContact,
+            allowedOptions: formatAllowedOptions(
+              effectiveAllowed,
+              lang,
+            ),
           }),
         ],
         outboxActions: [],
         timelineEvents: [
-          { type: "ACTION_NOT_ALLOWED", data: { action: "reattempt" } },
+          { type: "OUTCOME_NOT_AVAILABLE", data: { action: "reattempt" } },
         ],
       };
     }
@@ -594,8 +613,8 @@ export function step(
 
     if (intent.dayOffset !== undefined) {
       const target = toIstCalendar(now, intent.dayOffset);
-      if (intent.dayOffset > 3 || target.weekday === 0) {
-        const nextValid = findNextValidIstDate(now, 1);
+      if (intent.dayOffset > maxDays || target.weekday === 0) {
+        const nextValid = findNextValidIstDate(now, 1, maxDays);
         const effectiveSlot = updatedSlot ?? "morning";
 
         // For ADDRESS_ISSUE without an address yet, remember suggested date/slot and ask for address first
@@ -795,19 +814,22 @@ export function step(
 
   // Rule 7: Address
   if (intent.type === "address") {
-    if (!isActionAllowed("address", context)) {
+    if (!isOutcomeAllowed("address", brandConfig.allowedOutcomes, context)) {
       return {
-        newState: "HANDED_TO_OPS",
+        newState: "COLLECTING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [
-          renderTemplate("handoff_to_ops", lang, {
+          renderTemplate("outcome_not_available", lang, {
             brand: shipment.brand,
-            opsContact,
+            allowedOptions: formatAllowedOptions(
+              effectiveAllowed,
+              lang,
+            ),
           }),
         ],
         outboxActions: [],
         timelineEvents: [
-          { type: "ACTION_NOT_ALLOWED", data: { action: "address" } },
+          { type: "OUTCOME_NOT_AVAILABLE", data: { action: "address" } },
         ],
       };
     }
@@ -851,19 +873,22 @@ export function step(
 
   // Rule 8: Pay online
   if (intent.type === "pay_online") {
-    if (!isActionAllowed("prepaid", context)) {
+    if (!isOutcomeAllowed("prepaid", brandConfig.allowedOutcomes, context)) {
       return {
-        newState: "HANDED_TO_OPS",
+        newState: "COLLECTING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [
-          renderTemplate("handoff_to_ops", lang, {
+          renderTemplate("outcome_not_available", lang, {
             brand: shipment.brand,
-            opsContact,
+            allowedOptions: formatAllowedOptions(
+              effectiveAllowed,
+              lang,
+            ),
           }),
         ],
         outboxActions: [],
         timelineEvents: [
-          { type: "ACTION_NOT_ALLOWED", data: { action: "prepaid" } },
+          { type: "OUTCOME_NOT_AVAILABLE", data: { action: "prepaid" } },
         ],
       };
     }
@@ -883,6 +908,26 @@ export function step(
 
   // Rule 9: Return / Not ordered
   if (intent.type === "return" || intent.type === "not_ordered") {
+    if (!isOutcomeAllowed("rto", brandConfig.allowedOutcomes, context)) {
+      return {
+        newState: "COLLECTING",
+        newSlots: { ...slots, unclearCount: 0 },
+        replies: [
+          renderTemplate("outcome_not_available", lang, {
+            brand: shipment.brand,
+            allowedOptions: formatAllowedOptions(
+              effectiveAllowed,
+              lang,
+            ),
+          }),
+        ],
+        outboxActions: [],
+        timelineEvents: [
+          { type: "OUTCOME_NOT_AVAILABLE", data: { action: "rto" } },
+        ],
+      };
+    }
+
     const rtoReason =
       intent.type === "not_ordered"
         ? "CUSTOMER_NEVER_ORDERED"
@@ -1011,7 +1056,8 @@ function continueAddressFlow(
         replies: [
           renderTemplate("handoff_to_ops", lang, {
             brand: shipment.brand,
-            opsContact: context?.opsContact ?? "NDR Support Desk",
+            opsContact:
+              context?.opsContact ?? getBrandConfig(shipment.brand).supportContact,
           }),
         ],
         outboxActions: [],

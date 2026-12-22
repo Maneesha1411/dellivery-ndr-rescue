@@ -2,13 +2,81 @@
 
 | Dataset | Mode | Passed / Total | Accuracy | LLM Calls / Conv | ₹ / Conv | ₹ / Rescued |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| extra_conversations.jsonl | rules-only | 27/40 | 67.5% | 0 | ₹0.0000 | ₹0.0000 |
+| sample_conversations (300) | rules-only | 282/300 | 94% | 0 | ₹0.0000 | ₹0.0000 |
+| extra_conversations (40) | rules-only | 27/40 | 67.5% | 0 | ₹0.0000 | ₹0.0000 |
 
 # Evaluation Report
 
-Generated: 2026-12-22T10:01:01.198Z
+Generated: 2026-12-22T10:39:45.403Z
 
-### extra_conversations.jsonl (rules-only)
+### sample_conversations (300) (rules-only)
+
+- **Overall accuracy:** 282/300 (**94%**)
+- **Rescued (DONE) count:** 209
+- **LLM calls:** 0 total (0 per conversation)
+- **Cost:** ₹0.0000 total | ₹0.0000 per conversation | ₹0.0000 per rescued shipment
+
+#### Accuracy by Action
+
+| Action | Passed | Total | Accuracy |
+| :--- | ---: | ---: | ---: |
+| address_update | 55 | 55 | 100.0% |
+| close_politely | 20 | 20 | 100.0% |
+| no_promise | 17 | 17 | 100.0% |
+| no_reply | 21 | 21 | 100.0% |
+| opt_out | 15 | 15 | 100.0% |
+| prepaid | 31 | 31 | 100.0% |
+| reattempt | 97 | 97 | 100.0% |
+| redirect | 0 | 18 | 0.0% |
+| rto | 26 | 26 | 100.0% |
+
+#### Accuracy by Language
+
+| Language | Passed | Total | Accuracy |
+| :--- | ---: | ---: | ---: |
+| en | 88 | 94 | 93.6% |
+| hi | 65 | 69 | 94.2% |
+| hinglish | 84 | 88 | 95.5% |
+| ta | 45 | 49 | 91.8% |
+
+#### Confusion Table (Gold \ Predicted)
+
+| Gold \ Predicted | address_update | close_politely | no_promise | no_reply | opt_out | prepaid | reattempt | rto | unclear |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| address_update | 55 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| close_politely | 0 | 20 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| no_promise | 0 | 0 | 17 | 0 | 0 | 0 | 0 | 0 | 0 |
+| no_reply | 0 | 0 | 0 | 21 | 0 | 0 | 0 | 0 | 0 |
+| opt_out | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 0 | 0 |
+| prepaid | 0 | 0 | 0 | 0 | 0 | 31 | 0 | 0 | 0 |
+| reattempt | 0 | 0 | 0 | 0 | 0 | 0 | 97 | 0 | 0 |
+| redirect | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 18 |
+| rto | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 26 | 0 |
+
+#### Failures (18)
+
+| Conversation ID | Language | Gold | Predicted | Reason |
+| :--- | :--- | :--- | :--- | :--- |
+| CONV013 | hinglish | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV043 | en | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV047 | en | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV050 | ta | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV056 | en | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV084 | ta | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV117 | ta | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV149 | hi | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV171 | hinglish | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV172 | en | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV181 | hi | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV224 | hi | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV238 | en | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV240 | en | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV266 | hinglish | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV277 | hinglish | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV285 | hi | redirect | unclear | action mismatch: expected redirect, got unclear |
+| CONV292 | ta | redirect | unclear | action mismatch: expected redirect, got unclear |
+
+### extra_conversations (40) (rules-only)
 
 - **Overall accuracy:** 27/40 (**67.5%**)
 - **Rescued (DONE) count:** 18

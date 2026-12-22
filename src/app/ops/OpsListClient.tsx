@@ -155,6 +155,12 @@ export default function OpsListClient({
           </span>
         </div>
         <div className="flex items-center gap-3 text-xs">
+          <Link
+            href="/ops/brands"
+            className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-medium"
+          >
+            Brand Settings
+          </Link>
           <span className="text-slate-600">
             Signed in as <strong className="text-slate-900">{username}</strong>
           </span>
