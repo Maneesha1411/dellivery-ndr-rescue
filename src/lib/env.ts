@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export const envSchema = z.object({
   DATABASE_URL: z.string().min(1),
+  DIRECT_URL: z.string().min(1),
   TMS_BASE_URL: z.string().url().default("https://d2fx6o52qv8n2b.cloudfront.net"),
   TMS_API_KEY: z.string().min(1),
   GEMINI_API_KEY: z.string().min(1),
