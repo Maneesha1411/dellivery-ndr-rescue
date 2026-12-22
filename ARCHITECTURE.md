@@ -59,15 +59,22 @@ Defined in [schema.prisma](file:///c:/projects/dellivery-ndr-rescue/prisma/schem
 
 ## Conversation State Machine
 
+Verified against [policy.ts](file:///c:/projects/dellivery-ndr-rescue/src/lib/agent/policy.ts) and [lifecycle.ts](file:///c:/projects/dellivery-ndr-rescue/src/lib/lifecycle.ts):
+
 ```text
 INIT ──(sendPendingOpenings / eval start)──▶ OPENED
-OPENED / COLLECTING ──(slot / address / prepaid / rto proposed)──▶ CONFIRMING
+INIT ──(already resolved locally or in TMS)──▶ CLOSED (closeReason: ALREADY_RESOLVED)
+OPENED ──(partial info / not_ordered check / no_promise / off_topic / 1st unclear / outcome_not_available)──▶ COLLECTING
+OPENED / COLLECTING ──(complete slot/address/prepaid/return or insisting on not_ordered)──▶ CONFIRMING
+CONFIRMING ──(confirm_no or new slot/address)──▶ COLLECTING
 CONFIRMING ──(confirm_yes + TMS 200)──▶ DONE
 CONFIRMING ──(confirm_yes + TMS 5xx/timeout)──▶ CONFIRMING (Outbox PENDING -> cron tick completes to DONE)
-ANY ACTIVE ──(STOP / opt_out)──▶ OPTED_OUT (silent)
-ANY ACTIVE ──(abuse)──▶ CLOSED (silent)
-ANY ACTIVE ──(2x unclear / 4xx TMS error / post-DONE change / no-reply timeout)──▶ HANDED_TO_OPS
-INIT ──(already resolved locally or in TMS)──▶ CLOSED (closeReason: ALREADY_RESOLVED)
+DONE ──(greeting or 1st unclear)──▶ DONE (replies booking_status; stays DONE)
+DONE ──(thanks / ok / confirm_yes)──▶ DONE (replies all_set; stays DONE)
+DONE ──(explicit change request or 2nd unclear)──▶ HANDED_TO_OPS
+ANY ACTIVE ──(STOP / opt_out)──▶ OPTED_OUT (sends 1 opt_out_confirm message, queues opt-out write, then silent forever)
+ANY ACTIVE ──(abuse)──▶ CLOSED (sends 1 close_politely message with supportContact, no TMS write, not an opt-out)
+ANY ACTIVE ──(2x unclear / 4xx TMS error / pincode check unavailable / no-reply timeout)──▶ HANDED_TO_OPS
 ```
 
 ---
@@ -101,7 +108,7 @@ See [rate-limit-budget.md](file:///c:/projects/dellivery-ndr-rescue/docs/rate-li
 
 ## Trade-Offs
 
-- **Rules + LLM (propose, never decide):** Deterministic rules handle ~94% of turns at zero cost; Gemini is only called for unclear/weekday/date turns and returns structured JSON validated by Zod.
+- **Rules + LLM (propose, never decide):** Rules alone pass 94% of sample conversations (≈96% of customer turns) at zero cost; Gemini is only called for unclear/weekday/date turns and returns structured JSON validated by Zod.
 - **Templates over generated text:** Guarantees zero unauthorized discount/refund promises and exact script/tone in 4 languages.
 - **LLM never computes dates:** Gemini returns `{ relativeDay | weekday | date }`; TypeScript computes `dayOffset` in `Asia/Kolkata` and `policy.ts` enforces `0..3` days and no Sundays.
 - **Polling vs. webhooks:** The TMS sandbox has no webhooks, so `runIntake` polls 5 pages/tick with a 1-page overlap to avoid skipping items when resolved NDRs leave the list.

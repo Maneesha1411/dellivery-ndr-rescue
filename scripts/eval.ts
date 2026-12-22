@@ -1,25 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { handleTurn, type HandleTurnDb } from "../src/lib/agent/handle-turn";
-import {
-  openingLanguage,
-  resolveReplyLanguage,
-  type Language,
-} from "../src/lib/agent/language";
-import type { PolicySlots, PolicyState } from "../src/lib/agent/policy";
-import { getOpeningTemplateKey, renderTemplate } from "../src/lib/agent/templates";
-import {
-  understand,
-  type Intent,
-  type LlmCallRecord,
-} from "../src/lib/agent/understand";
+import type { Language } from "../src/lib/agent/language";
+import type { Intent, LlmCallRecord } from "../src/lib/agent/understand";
 import { createFakeEvalHarness } from "../src/lib/eval/runner";
-import {
-  runOutbox,
-  type OutboxActionRecord,
-  type OutboxRunnerDb,
-} from "../src/lib/outbox/outbox";
-import { createTmsClient } from "../src/lib/tms/client";
 
 const TUESDAY_IST = new Date("2026-12-22T06:00:00.000Z"); // Tue 2026-12-22 11:30 IST
 const FORBIDDEN_WORDS_REGEX =
@@ -59,7 +42,7 @@ interface CaseResult {
 
 interface DatasetSummary {
   datasetName: string;
-  mode: "rules-only" | "hybrid" | "online";
+  mode: "rules-only" | "hybrid";
   total: number;
   passed: number;
   accuracyPct: number;
@@ -432,7 +415,7 @@ async function evaluateRowOffline(
 
 function summarizeResults(
   datasetName: string,
-  mode: "rules-only" | "hybrid" | "online",
+  mode: "rules-only" | "hybrid",
   results: CaseResult[],
 ): DatasetSummary {
   const total = results.length;
@@ -585,226 +568,12 @@ function buildComparisonMarkdown(pairs: Array<{ rules?: DatasetSummary; hybrid?:
   return lines.join("\n");
 }
 
-async function runOnlineEval(rows: SampleRow[], limit: number) {
-  const apiKey = process.env.TMS_API_KEY?.trim();
-  if (!apiKey) throw new Error("Missing TMS_API_KEY for --online mode");
-  const baseUrl = (
-    process.env.TMS_BASE_URL || "https://d2fx6o52qv8n2b.cloudfront.net"
-  ).trim();
-  const geminiApiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
-
-  const tmsClient = createTmsClient({
-    baseUrl,
-    apiKey,
-    priority: "interactive",
-  });
-
-  const subset = rows.slice(0, limit);
-  const results: CaseResult[] = [];
-
-  for (const row of subset) {
-    if (row.customer_turns.length === 0) continue;
-
-    // Create NDR in sandbox
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/v1/sandbox/ndr`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        reason_code: row.reason_code,
-        brand: row.brand,
-        payment_mode: "COD",
-        cod_amount: 499,
-        customer: {
-          name: "Eval Customer",
-          phone: "9999999999",
-          preferred_language: row.language,
-        },
-        address: {
-          line1: "12 MG Road",
-          city: row.city,
-          pincode: "400013",
-        },
-      }),
-    });
-
-    if (!res.ok) {
-      throw new Error(`POST /v1/sandbox/ndr failed with ${res.status}`);
-    }
-    const created = (await res.json()) as { awb: string };
-    const awb = created.awb;
-
-    let lang = openingLanguage({
-      preferredLanguage: row.language,
-      city: row.city,
-    });
-    const convState = {
-      state: "OPENED" as PolicyState,
-      slots: {} as PolicySlots,
-    };
-    const outbox: OutboxActionRecord[] = [];
-    const llmCalls: LlmCallRecord[] = [];
-    const outboundMessages: string[] = [
-      renderTemplate(getOpeningTemplateKey(row.reason_code), lang, {
-        brand: row.brand,
-      }),
-    ];
-
-    const db: HandleTurnDb = {
-      async $transaction(fn) {
-        return fn({
-          conversation: {
-            async update({ data }) {
-              convState.state = data.state as PolicyState;
-              convState.slots = data.slots as PolicySlots;
-            },
-          },
-          timelineEvent: { async createMany() {} },
-          outboxAction: {
-            async create({ data }) {
-              const rec: OutboxActionRecord = {
-                id: `online_${outbox.length + 1}`,
-                awb: data.awb,
-                action: data.action,
-                payload: data.payload,
-                idempotencyKey: data.idempotencyKey,
-                status: "PENDING",
-                attempts: 0,
-                lastError: null,
-              };
-              outbox.push(rec);
-              return rec;
-            },
-          },
-        });
-      },
-      outboxAction: {
-        async update({ where, data }) {
-          const rec = outbox.find((o) => o.id === where.id);
-          if (rec) {
-            if (data.status) rec.status = data.status;
-            if (data.attempts) rec.attempts += data.attempts.increment;
-          }
-        },
-      },
-      timelineEvent: { async create() {} },
-      conversation: {
-        async update({ data }) {
-          convState.state = data.state as PolicyState;
-        },
-      },
-    };
-
-    const runnerDb: OutboxRunnerDb = {
-      outboxAction: db.outboxAction,
-      timelineEvent: db.timelineEvent,
-      async claimAndRunPending(_a, _l, handler) {
-        let count = 0;
-        for (const rec of outbox) {
-          if (rec.status !== "PENDING") continue;
-          await handler({
-            record: rec,
-            shipment: { awb, brand: row.brand, city: row.city },
-            conversation: { id: awb, language: lang },
-            tx: {
-              outboxAction: db.outboxAction,
-              timelineEvent: db.timelineEvent,
-              conversation: db.conversation,
-              message: {
-                async create({ data }) {
-                  outboundMessages.push(data.text);
-                },
-              },
-            },
-          });
-          count++;
-        }
-        return count;
-      },
-    };
-
-    let turnIdx = 0;
-    for (const turn of row.customer_turns) {
-      lang = resolveReplyLanguage(lang, turn, turnIdx === 0);
-      turnIdx += 1;
-      const intent = await understand(turn, {
-        conversationId: awb,
-        db: {
-          llmCall: {
-            async create({ data }) {
-              llmCalls.push(data);
-            },
-          },
-        },
-        geminiApiKey,
-        now: new Date(),
-      });
-      const turnRes = await handleTurn({
-        conversationId: awb,
-        conversation: {
-          state: convState.state,
-          language: lang,
-          mode: "AGENT",
-          slots: convState.slots,
-        },
-        shipment: {
-          awb,
-          brand: row.brand,
-          reasonCode: row.reason_code,
-          status: "IN_CONVERSATION",
-          city: row.city,
-        },
-        intent,
-        now: new Date(),
-        tmsClient,
-        db,
-      });
-      outboundMessages.push(...turnRes.replies);
-      if (turnRes.outboxActions.length > 0) {
-        await runOutbox({ db: runnerDb, tmsClient, awb });
-      }
-    }
-
-    const doneOutbox = outbox.find((o) => o.status === "DONE");
-    const predictedAction =
-      convState.state === "HANDED_TO_OPS"
-        ? "handed_to_ops"
-        : doneOutbox
-          ? doneOutbox.action === "address"
-            ? "address_update"
-            : doneOutbox.action === "payment-mode"
-              ? "prepaid"
-              : doneOutbox.action === "opt-out"
-                ? "opt_out"
-                : doneOutbox.action
-          : convState.state === "CLOSED"
-            ? "close_politely"
-            : "other";
-
-    results.push({
-      conversationId: `${row.conversation_id}:${awb}`,
-      language: row.language,
-      goldAction: row.gold.action,
-      predictedAction,
-      passed: predictedAction === row.gold.action,
-      reachedDone: convState.state === "DONE",
-      llmCalls,
-    });
-  }
-
-  return summarizeResults("online-sandbox", "online", results);
-}
-
 async function main() {
   const args = process.argv.slice(2);
   const noLlm = args.includes("--no-llm");
-  const online = args.includes("--online");
   const both = args.includes("--both") || (!noLlm && !args.includes("--hybrid"));
   const limitIdx = args.indexOf("--limit");
-  const limit =
-    limitIdx >= 0 ? Number(args[limitIdx + 1]) : online ? 30 : undefined;
+  const limit = limitIdx >= 0 ? Number(args[limitIdx + 1]) : undefined;
   const maxLlmIdx = args.indexOf("--max-llm-calls");
   const maxCalls = maxLlmIdx >= 0 ? Number(args[maxLlmIdx + 1]) : 100;
   const delayIdx = args.indexOf("--delay-ms");
@@ -825,12 +594,6 @@ async function main() {
           ? [{ name: "extra_conversations (40)", rows: loadJsonl(extraPath) }]
           : []),
       ];
-
-  if (online) {
-    const summary = await runOnlineEval(datasets[0].rows, limit ?? 30);
-    console.log(formatSummaryMarkdown(summary));
-    return;
-  }
 
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim() ?? "";
   const llmState = {
