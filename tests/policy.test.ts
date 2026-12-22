@@ -278,7 +278,7 @@ describe("policy.step", () => {
       { type: "confirm_yes" },
       TUESDAY_IST,
     );
-    expect(c2.newState).toBe("DONE");
+    expect(c2.newState).toBe("CONFIRMING");
     expect(c2.replies).toEqual([]);
     expect(c2.pendingWrite?.templateKey).toBe("done_prepaid");
     expect(c2.outboxActions).toEqual([
@@ -333,12 +333,48 @@ describe("policy.step", () => {
       { type: "confirm_yes" },
       TUESDAY_IST,
     );
-    expect(confirmed.newState).toBe("DONE");
+    expect(confirmed.newState).toBe("CONFIRMING");
     expect(confirmed.replies).toEqual([]);
     expect(confirmed.pendingWrite?.templateKey).toBe("done_reattempt");
     expect(confirmed.outboxActions).toEqual([
       { action: "reattempt", payload: { date: "2026-12-23", slot: "morning" } },
     ]);
+
+    // After DONE -> STOP still opts out
+    const stopAfterDone = step(
+      baseConv({ state: "DONE" }),
+      baseShipment(),
+      { type: "opt_out" },
+      TUESDAY_IST,
+    );
+    expect(stopAfterDone.newState).toBe("OPTED_OUT");
+    expect(stopAfterDone.outboxActions).toEqual([
+      { action: "opt-out", payload: {} },
+    ]);
+
+    // After DONE -> "thanks" / "ok" replies all_set, no handoff, no TMS write
+    const thanksAfterDone = step(
+      baseConv({ state: "DONE" }),
+      baseShipment(),
+      { type: "unclear" },
+      TUESDAY_IST,
+      { rawText: "thanks" },
+    );
+    expect(thanksAfterDone.newState).toBe("DONE");
+    expect(thanksAfterDone.outboxActions).toEqual([]);
+    expect(thanksAfterDone.replies[0]).toContain("all set");
+
+    // After DONE -> asking for a different slot hands to ops (no second booking)
+    const postDone = step(
+      baseConv({ state: "DONE" }),
+      baseShipment(),
+      { type: "reschedule", dayOffset: 2, slot: "evening" },
+      TUESDAY_IST,
+      { opsContact: "ops@dellivery.in" },
+    );
+    expect(postDone.newState).toBe("HANDED_TO_OPS");
+    expect(postDone.outboxActions).toEqual([]);
+    expect(postDone.replies[0]).toContain("ops@dellivery.in");
   });
 
   it("Rule 11: two unclear messages in a row hand to ops politely", () => {
@@ -395,6 +431,15 @@ function makeFakeTmsClient(
       usable: true,
     })),
     reattempt: vi.fn(async () => okResponse),
+    getShipment: vi.fn(async () => ({
+      awb: "DLV100",
+      status: "NDR",
+      payment_mode: "COD",
+      address: { line1: "Line 1", city: "Mumbai", pincode: "400013" },
+      next_attempt: null,
+      opted_out: false,
+      timeline: [],
+    })),
     updateAddress: vi.fn(async () => okResponse),
     setPaymentModePrepaid: vi.fn(async () => ({
       ...okResponse,
@@ -454,8 +499,8 @@ function makeFakeHandleTurnDb(): HandleTurnDb & {
       async update({ where, data }) {
         const rec = outbox.find((o) => o.id === where.id);
         if (rec) {
-          rec.status = data.status;
-          rec.attempts += data.attempts.increment;
+          if (data.status) rec.status = data.status;
+          if (data.attempts) rec.attempts += data.attempts.increment;
           if (data.lastError !== undefined) rec.lastError = data.lastError;
         }
       },
@@ -528,12 +573,12 @@ describe("handleTurn (pincode pre-check + transactional outbox execution)", () =
     expect(db.conversations.get("conv_1")?.state).toBe("HANDED_TO_OPS");
     expect(db.outbox[0]?.status).toBe("FAILED");
     expect(res.replies[0]).toContain("ops@dellivery.in");
-    expect(res.timelineEvents.some((e) => e.type === "TMS_WRITE_FAILED")).toBe(
+    expect(res.timelineEvents.some((e) => e.type === "HANDED_TO_OPS")).toBe(
       true,
     );
   });
 
-  it("TMS-down TmsUnavailableError: marks outbox FAILED, transitions to HANDED_TO_OPS, and renders handoff_to_ops", async () => {
+  it("TMS-down TmsUnavailableError: leaves action PENDING and replies request_saved", async () => {
     const tmsClient = makeFakeTmsClient({
       reattempt: vi.fn(async () => {
         throw new TmsUnavailableError("TMS 503 after 5 attempts", 5, 503);
@@ -559,12 +604,9 @@ describe("handleTurn (pincode pre-check + transactional outbox execution)", () =
       opsContact: "ops@dellivery.in",
     });
 
-    expect(res.newState).toBe("HANDED_TO_OPS");
-    expect(db.outbox[0]?.status).toBe("FAILED");
-    expect(res.replies[0]).toContain("ops@dellivery.in");
-    expect(res.timelineEvents.some((e) => e.type === "TMS_WRITE_FAILED")).toBe(
-      true,
-    );
+    expect(res.newState).toBe("CONFIRMING");
+    expect(db.outbox[0]?.status).toBe("PENDING");
+    expect(res.replies[0]).toContain("Your request is saved; we will confirm shortly.");
   });
 
   it("checks pincode serviceability via TMS before calling pure step()", async () => {

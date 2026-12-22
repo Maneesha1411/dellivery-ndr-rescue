@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/db/prisma";
 import { runIntake } from "@/lib/intake";
+import { createPrismaOutboxRunnerDb, runOutbox } from "@/lib/outbox/outbox";
 import { createTmsClient } from "@/lib/tms/client";
 import { PostgresTmsRateLimiter } from "@/lib/tms/rate-limiter";
 
@@ -30,8 +31,13 @@ async function handleTick(req: Request) {
     rateLimiter: new PostgresTmsRateLimiter(prisma),
   });
 
-  const result = await runIntake({ client, db: prisma });
-  return NextResponse.json({ ok: true, ...result });
+  const intake = await runIntake({ client, db: prisma });
+  const outbox = await runOutbox({
+    db: createPrismaOutboxRunnerDb(prisma),
+    tmsClient: client,
+  });
+
+  return NextResponse.json({ ok: true, intake, outbox });
 }
 
 export async function GET(req: Request) {

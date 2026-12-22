@@ -1,5 +1,6 @@
 import {
   enqueueOutboxAction,
+  formatDoneMessage,
   runOutboxAction,
   type OutboxActionRecord,
   type OutboxDb,
@@ -35,12 +36,7 @@ export interface HandleTurnDb extends OutboxDb {
   conversation: {
     update(args: {
       where: { id: string };
-      data: { state: string };
-    }): Promise<unknown>;
-  };
-  timelineEvent: {
-    create(args: {
-      data: { awb: string; type: string; data: Record<string, unknown> };
+      data: { state: string; resolvedAt?: Date | null; outcome?: string | null };
     }): Promise<unknown>;
   };
 }
@@ -61,11 +57,12 @@ export interface HandleTurnOptions {
 /**
  * Orchestrates one turn:
  * 1. Pre-checks 6-digit pincode serviceability via TMS client before calling pure step().
- *    If TMS is unavailable, leaves pincodeUsable undefined so step() never confirms an unverified address.
  * 2. Runs pure step().
  * 3. Inside one DB transaction, updates Conversation state/slots, writes TimelineEvents, and enqueues OutboxActions.
- * 4. Runs any enqueued OutboxAction; only on TMS success renders done_* (with paymentLink for prepaid).
- *    On TmsValidationError or TmsUnavailableError, updates Conversation to HANDED_TO_OPS and renders handoff_to_ops.
+ * 4. Runs any enqueued OutboxAction:
+ *    - On TMS success: sets DONE, renders done_* (with paymentLink for prepaid).
+ *    - On TmsUnavailableError: leaves action PENDING, replies request_saved.
+ *    - On TmsValidationError: marks FAILED, sets HANDED_TO_OPS, writes HANDED_TO_OPS timeline, replies handoff_to_ops.
  */
 export async function handleTurn(
   options: HandleTurnOptions,
@@ -83,7 +80,6 @@ export async function handleTurn(
     rawText,
   } = options;
 
-  // 1. Check pincode serviceability via TMS before calling pure step()
   const candidatePin = intent.address?.pincode;
   let pincodeUsable: boolean | undefined;
   if (candidatePin && /^\d{6}$/.test(candidatePin)) {
@@ -91,12 +87,10 @@ export async function handleTurn(
       const check = await tmsClient.checkPincode(candidatePin);
       pincodeUsable = check.usable;
     } catch {
-      // Leave pincodeUsable undefined -> step() treats it as unknown and hands to ops
       pincodeUsable = undefined;
     }
   }
 
-  // 2. Call pure policy step()
   const result = step(conversation, shipment, intent, now, {
     pincodeUsable,
     opsContact,
@@ -104,7 +98,6 @@ export async function handleTurn(
     rawText,
   });
 
-  // 3. Persist conversation state + timeline + outbox actions in one transaction
   const enqueued: OutboxActionRecord[] = await db.$transaction(async (tx) => {
     await tx.conversation.update({
       where: { id: conversationId },
@@ -140,7 +133,6 @@ export async function handleTurn(
     return result;
   }
 
-  // 4. Execute the enqueued outbox action and render done_* only on TMS success
   const primaryRecord = enqueued[0];
   const outboxResult = await runOutboxAction(
     db,
@@ -150,21 +142,38 @@ export async function handleTurn(
   );
 
   if (outboxResult.ok) {
-    const vars = {
-      ...result.pendingWrite.vars,
-      ...(result.pendingWrite.templateKey === "done_prepaid"
-        ? { paymentLink: outboxResult.response.payment_link }
-        : {}),
-    };
+    const finalState = primaryRecord.action === "opt-out" ? "OPTED_OUT" : "DONE";
+    await db.conversation.update({
+      where: { id: conversationId },
+      data: {
+        state: finalState,
+        resolvedAt: new Date(),
+        outcome: primaryRecord.action,
+      },
+    });
 
     return {
       ...result,
+      newState: finalState,
       replies: [
-        renderTemplate(
-          result.pendingWrite.templateKey,
+        formatDoneMessage(
+          primaryRecord,
+          outboxResult.response,
           conversation.language,
-          vars,
+          shipment.brand,
         ),
+      ],
+    };
+  }
+
+  if (outboxResult.pending) {
+    return {
+      ...result,
+      newState: result.newState,
+      replies: [
+        renderTemplate("request_saved", conversation.language, {
+          brand: shipment.brand,
+        }),
       ],
     };
   }
@@ -176,10 +185,10 @@ export async function handleTurn(
   await db.timelineEvent.create({
     data: {
       awb: shipment.awb,
-      type: "TMS_WRITE_FAILED",
+      type: "HANDED_TO_OPS",
       data: {
+        reason: "TMS_VALIDATION_ERROR",
         action: primaryRecord.action,
-        error: outboxResult.error.message,
       },
     },
   });
@@ -197,10 +206,10 @@ export async function handleTurn(
     timelineEvents: [
       ...result.timelineEvents,
       {
-        type: "TMS_WRITE_FAILED",
+        type: "HANDED_TO_OPS",
         data: {
+          reason: "TMS_VALIDATION_ERROR",
           action: primaryRecord.action,
-          error: outboxResult.error.message,
         },
       },
     ],

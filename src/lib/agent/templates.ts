@@ -39,6 +39,8 @@ export type TemplateKey =
   | "opt_out_confirm"
   | "reminder"
   | "handoff_to_ops"
+  | "request_saved"
+  | "all_set"
   | "unclear";
 
 export type TemplateVars = Partial<{
@@ -270,6 +272,19 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
       "Hum aapko hamari delivery support team ({opsContact}) se jod rahe hain, woh jaldi aapse sampark karenge.",
     hi: "हम आपको हमारी डिलीवरी सहायता टीम ({opsContact}) से जोड़ रहे हैं, वे जल्द ही आपसे संपर्क करेंगे।",
     ta: "உங்களை எங்கள் டெலிவரி உதவி குழுவுடன் ({opsContact}) இணைக்கிறேன், அவர்கள் விரைவில் உங்களைத் தொடர்பு கொள்வார்கள்.",
+  },
+  request_saved: {
+    en: "Your request is saved; we will confirm shortly.",
+    hinglish: "Aapka request save ho gaya hai; hum jaldi confirm karenge.",
+    hi: "आपका अनुरोध सहेज लिया गया है; हम जल्द ही पुष्टि करेंगे।",
+    ta: "உங்கள் கோரிக்கை சேமிக்கப்பட்டது; விரைவில் உறுதிப்படுத்துவோம்.",
+  },
+  all_set: {
+    en: "You're all set! Your {brand} order update is already confirmed.",
+    hinglish:
+      "Sab set hai! Aapka {brand} order update pehle hi confirm ho chuka hai.",
+    hi: "सब तैयार है! आपके {brand} ऑर्डर का अपडेट पहले ही कन्फर्म हो चुका है।",
+    ta: "எல்லாம் தயார்! உங்கள் {brand} ஆர்டர் விவரம் ஏற்கனவே உறுதிப்படுத்தப்பட்டுவிட்டது.",
   },
   unclear: {
     en: "Sorry, I did not catch that. Please let me know if you want a re-attempt (day and morning/afternoon/evening), an address update, online payment, or a return.",

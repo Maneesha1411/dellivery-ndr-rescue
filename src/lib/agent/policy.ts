@@ -114,6 +114,13 @@ function findNextValidIstDate(now: Date, preferredOffset = 1): string {
   return toIstCalendar(now, 1).date;
 }
 
+const THANKS_REGEX =
+  /^\s*(?:thanks|thank\s*you|dhanyavaad|shukriya|धन्यवाद|நன்றி)\s*[.!]*\s*$/i;
+
+function isThanksMessage(rawText?: string): boolean {
+  return Boolean(rawText && THANKS_REGEX.test(rawText));
+}
+
 function isActionAllowed(
   action: AllowedAction,
   context?: PolicyContext,
@@ -141,12 +148,11 @@ export function step(
       : {}),
   };
 
-  // Rule 1: Opted out or mode HUMAN (or already terminal) -> no replies at all
+  // Rule 1: Opted out or mode HUMAN (or already closed/handed off) -> no replies at all
   if (
     conversation.state === "OPTED_OUT" ||
     shipment.status === "OPTED_OUT" ||
     conversation.mode === "HUMAN" ||
-    conversation.state === "DONE" ||
     conversation.state === "CLOSED" ||
     conversation.state === "HANDED_TO_OPS"
   ) {
@@ -177,7 +183,7 @@ export function step(
     };
   }
 
-  // Rule 3: Opt-out -> queue opt-out action, ONE confirmation, OPTED_OUT
+  // Rule 3: Opt-out -> queue opt-out action, ONE confirmation, OPTED_OUT (applies even in DONE)
   if (intent.type === "opt_out") {
     return {
       newState: "OPTED_OUT",
@@ -185,6 +191,39 @@ export function step(
       replies: [renderTemplate("opt_out_confirm", lang)],
       outboxActions: [{ action: "opt-out", payload: {} }],
       timelineEvents: [{ type: "OPTED_OUT", data: {} }],
+    };
+  }
+
+  // After DONE: confirm_yes/ok/thanks -> all_set; new change requests -> hand to ops
+  if (conversation.state === "DONE") {
+    if (
+      intent.type === "confirm_yes" ||
+      isThanksMessage(context?.rawText)
+    ) {
+      return {
+        newState: "DONE",
+        newSlots: slots,
+        replies: [
+          renderTemplate("all_set", lang, { brand: shipment.brand }),
+        ],
+        outboxActions: [],
+        timelineEvents: [],
+      };
+    }
+
+    return {
+      newState: "HANDED_TO_OPS",
+      newSlots: slots,
+      replies: [
+        renderTemplate("handoff_to_ops", lang, {
+          brand: shipment.brand,
+          opsContact,
+        }),
+      ],
+      outboxActions: [],
+      timelineEvents: [
+        { type: "HANDED_TO_OPS", data: { reason: "POST_DONE_CHANGE" } },
+      ],
     };
   }
 
@@ -249,7 +288,7 @@ export function step(
     const pending = slots.pendingAction;
     if (pending === "reattempt" && slots.date && slots.slot) {
       return {
-        newState: "DONE",
+        newState: "CONFIRMING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [],
         outboxActions: [
@@ -260,7 +299,7 @@ export function step(
         ],
         timelineEvents: [
           {
-            type: "ACTION_CONFIRMED",
+            type: "ACTION_QUEUED",
             data: { action: "reattempt", date: slots.date, slot: slots.slot },
           },
         ],
@@ -283,7 +322,7 @@ export function step(
     ) {
       const addr = slots.address;
       return {
-        newState: "DONE",
+        newState: "CONFIRMING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [],
         outboxActions: [
@@ -298,7 +337,7 @@ export function step(
         ],
         timelineEvents: [
           {
-            type: "ACTION_CONFIRMED",
+            type: "ACTION_QUEUED",
             data: { action: "address", pincode: addr.pincode },
           },
         ],
@@ -316,7 +355,7 @@ export function step(
 
     if (pending === "prepaid") {
       return {
-        newState: "DONE",
+        newState: "CONFIRMING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [],
         outboxActions: [
@@ -326,7 +365,7 @@ export function step(
           },
         ],
         timelineEvents: [
-          { type: "ACTION_CONFIRMED", data: { action: "payment-mode" } },
+          { type: "ACTION_QUEUED", data: { action: "payment-mode" } },
         ],
         pendingWrite: {
           templateKey: "done_prepaid",
@@ -340,12 +379,12 @@ export function step(
     if (pending === "rto") {
       const reason = slots.rtoReason ?? "CUSTOMER_REFUSED";
       return {
-        newState: "DONE",
+        newState: "CONFIRMING",
         newSlots: { ...slots, unclearCount: 0 },
         replies: [],
         outboxActions: [{ action: "rto", payload: { reason } }],
         timelineEvents: [
-          { type: "ACTION_CONFIRMED", data: { action: "rto", reason } },
+          { type: "ACTION_QUEUED", data: { action: "rto", reason } },
         ],
         pendingWrite: {
           templateKey: "done_return",
