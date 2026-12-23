@@ -10,8 +10,11 @@ import {
   verifyOpsCredentials,
   verifyOpsSessionToken,
 } from "@/lib/ops/auth";
-import { formatReasonCode } from "@/lib/ops/format";
+import { formatReasonCode, getStatusChipClass } from "@/lib/ops/format";
 import {
+  buildNeedsAttentionWhere,
+  getNeedsYouReasons,
+  getOpsListData,
   getOpsMetricsSql,
   istDateRangeToUtc,
   maskPhoneLast4,
@@ -48,10 +51,42 @@ vi.mock("@/lib/db/prisma", () => ({
       }),
     ),
     $executeRaw: vi.fn(async () => 1),
+    $queryRaw: vi.fn(async () => [
+      {
+        ndrs_received: 2,
+        contacted: 1,
+        replied: 1,
+        resolved: 0,
+        handed_to_ops: 1,
+        opted_out: 0,
+        not_contacted_yet: 1,
+        new_ndrs_contacted: 1,
+        median_contact_min: 5,
+        contacted_within_30m_pct: 100,
+        backlog_count: 0,
+        backlog_contacted: 0,
+        backlog_median_contact_min: null,
+        median_resolve_min: null,
+        rescued_count: 0,
+        rto_confirmed: 0,
+        outbox_pending: 0,
+        outbox_failed: 0,
+        llm_calls: 0,
+        llm_cost_inr: 0,
+        inr_per_rescue: null,
+        rescued_pct_all: 0,
+        rescued_pct_contacted: 0,
+      },
+    ]),
     conversation: {
       findUnique: vi.fn(async ({ where }: { where: { id: string } }) =>
         where.id === mockConvRecord.id ? mockConvRecord : null,
       ),
+      count: vi.fn(async () => 0),
+      findMany: vi.fn(async () => []),
+    },
+    shipment: {
+      findMany: vi.fn(async () => []),
     },
     optOut: {
       findUnique: vi.fn(async () => ({ phoneHash: "optout_phone_hash" })),
@@ -308,6 +343,11 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
     expect(capturedSql).toContain("PERCENTILE_CONT(0.5)");
     expect(capturedSql).toContain("COUNT(DISTINCT o.awb)");
     expect(capturedSql).toContain('MIN(COALESCE(o."doneAt", o."updatedAt"))');
+    expect(capturedSql).toContain('fo.first_done_at >= c."openedAt"');
+    expect(capturedSql).toContain("ALREADY_RESOLVED");
+    expect(capturedSql).toContain(
+      `c."state" = 'HANDED_TO_OPS' AND c."mode" = 'AGENT'`,
+    );
     expect(capturedSql).toContain("go_live_at");
     expect(capturedSql).toContain('fs."attemptedAt" >= gl.go_live_at');
     expect(capturedSql).toContain('fs."attemptedAt" < gl.go_live_at');
@@ -365,5 +405,110 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
     expect(metrics.backlogMedianContactMin).toBe(180);
     expect(metrics.medianResolveMin).toBe(14.5);
     expect(metrics.inrPerRescue).toBe(0.1);
+  });
+
+  it("uses one shared needs-attention definition so count and filtered list match, and paginates 50 per page", async () => {
+    const { prisma } = await import("@/lib/db/prisma");
+    const staleCutoff = new Date(Date.now() - 30 * 60_000);
+    const sharedWhere = buildNeedsAttentionWhere(staleCutoff);
+    expect(sharedWhere.OR).toEqual(
+      expect.arrayContaining([
+        { state: "HANDED_TO_OPS", mode: "AGENT" },
+      ]),
+    );
+
+    const now = new Date();
+    const convs = [
+      {
+        id: "c_ops_agent",
+        awb: "DLV_OPS_1",
+        state: "HANDED_TO_OPS",
+        mode: "AGENT" as const,
+        language: null,
+        outcome: null,
+        updatedAt: now,
+        shipment: {
+          brand: "Wakefit",
+          reasonCode: "CUSTOMER_NOT_REACHABLE",
+          outboxActions: [],
+          timelineEvents: [],
+        },
+        messages: [],
+      },
+      {
+        id: "c_ops_human",
+        awb: "DLV_OPS_2",
+        state: "HANDED_TO_OPS",
+        mode: "HUMAN" as const,
+        language: "en",
+        outcome: null,
+        updatedAt: now,
+        shipment: {
+          brand: "Wakefit",
+          reasonCode: "CUSTOMER_NOT_REACHABLE",
+          outboxActions: [],
+          timelineEvents: [],
+        },
+        messages: [],
+      },
+      {
+        id: "c_failed",
+        awb: "DLV_FAIL_1",
+        state: "CONFIRMING",
+        mode: "AGENT" as const,
+        language: "hinglish",
+        outcome: null,
+        updatedAt: now,
+        shipment: {
+          brand: "Wakefit",
+          reasonCode: "ADDRESS_ISSUE",
+          outboxActions: [{ status: "FAILED", createdAt: now }],
+          timelineEvents: [],
+        },
+        messages: [],
+      },
+    ];
+
+    const matching = convs.filter(
+      (c) => getNeedsYouReasons(c, staleCutoff).length > 0,
+    );
+    expect(matching.map((c) => c.id)).toEqual(["c_ops_agent", "c_failed"]);
+
+    vi.mocked(prisma.conversation.count).mockImplementation(
+      (async (args?: { where?: unknown }) => {
+        const whereStr = JSON.stringify(args?.where ?? {});
+        if (whereStr.includes("HANDED_TO_OPS")) {
+          return matching.length;
+        }
+        return convs.length;
+      }) as never,
+    );
+    vi.mocked(prisma.conversation.findMany).mockImplementation(
+      (async (args?: { where?: unknown }) => {
+        const whereStr = JSON.stringify(args?.where ?? {});
+        if (whereStr.includes("HANDED_TO_OPS")) {
+          return matching;
+        }
+        return convs;
+      }) as never,
+    );
+
+    const listData = await getOpsListData({ needsAttention: true });
+    expect(listData.pageSize).toBe(50);
+    expect(listData.needsAttentionCount).toBe(2);
+    expect(listData.totalCount).toBe(2);
+    expect(listData.items.length).toBe(listData.needsAttentionCount);
+    expect(listData.items.map((i) => i.id)).toEqual(["c_ops_agent", "c_failed"]);
+  });
+
+  it("maps status chips to expected colour-coded classes", () => {
+    expect(getStatusChipClass("INIT")).toContain("bg-slate-100");
+    expect(getStatusChipClass("OPENED")).toContain("bg-blue-100");
+    expect(getStatusChipClass("COLLECTING")).toContain("bg-amber-100");
+    expect(getStatusChipClass("CONFIRMING")).toContain("bg-amber-100");
+    expect(getStatusChipClass("DONE")).toContain("bg-emerald-100");
+    expect(getStatusChipClass("HANDED_TO_OPS")).toContain("bg-orange-100");
+    expect(getStatusChipClass("OPTED_OUT")).toContain("bg-slate-700");
+    expect(getStatusChipClass("CLOSED")).toContain("bg-slate-700");
   });
 });

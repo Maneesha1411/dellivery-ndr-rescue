@@ -1,4 +1,4 @@
-import type { PrismaClient } from "@/generated/prisma/client";
+import type { Prisma, PrismaClient } from "@/generated/prisma/client";
 import { getBrandConfig } from "@/config/brands";
 import { prisma } from "@/lib/db/prisma";
 
@@ -36,6 +36,8 @@ export interface OpsListFilters {
   q?: string;
   from?: string;
   to?: string;
+  page?: number;
+  pageSize?: number;
 }
 
 export interface OpsListItem {
@@ -145,7 +147,7 @@ export async function getOpsMetricsSql(
       SELECT
         COUNT(*) FILTER (WHERE c."openedAt" IS NOT NULL)::int AS contacted,
         COUNT(*) FILTER (WHERE c."lastCustomerAt" IS NOT NULL)::int AS replied,
-        COUNT(*) FILTER (WHERE c."state" = 'HANDED_TO_OPS')::int AS handed_to_ops,
+        COUNT(*) FILTER (WHERE c."state" = 'HANDED_TO_OPS' AND c."mode" = 'AGENT')::int AS handed_to_ops,
         COUNT(*) FILTER (WHERE c."state" = 'OPTED_OUT')::int AS opted_out,
         COUNT(*) FILTER (WHERE c."state" = 'INIT' AND c."mode" = 'AGENT')::int AS not_contacted_yet,
         COUNT(*) FILTER (
@@ -197,6 +199,8 @@ export async function getOpsMetricsSql(
       FROM first_outcome fo
       INNER JOIN "Conversation" c ON c.awb = fo.awb
       WHERE c."openedAt" IS NOT NULL
+        AND COALESCE(c."closeReason", '') <> 'ALREADY_RESOLVED'
+        AND fo.first_done_at >= c."openedAt"
       GROUP BY fo.awb, fo.first_done_at
     ),
     outbox_stats AS (
@@ -326,6 +330,68 @@ export async function getOpsMetricsSql(
   };
 }
 
+export const OPS_DEFAULT_PAGE_SIZE = 50;
+
+export function buildNeedsAttentionWhere(
+  staleCutoff: Date,
+): Prisma.ConversationWhereInput {
+  return {
+    OR: [
+      { state: "HANDED_TO_OPS", mode: "AGENT" },
+      {
+        shipment: {
+          outboxActions: {
+            some: {
+              OR: [
+                { status: "FAILED" },
+                { status: "PENDING", createdAt: { lte: staleCutoff } },
+              ],
+            },
+          },
+        },
+      },
+      {
+        shipment: {
+          timelineEvents: {
+            some: { type: "ABUSE_CLOSE" },
+          },
+        },
+      },
+    ],
+  };
+}
+
+export function getNeedsYouReasons(
+  conv: {
+    state: string;
+    mode: "AGENT" | "HUMAN";
+    shipment: {
+      outboxActions: Array<{ status: string; createdAt: Date }>;
+      timelineEvents: Array<{ id: string }>;
+    };
+  },
+  staleCutoff: Date,
+): OpsListItem["needsYouReasons"] {
+  const reasons: OpsListItem["needsYouReasons"] = [];
+  if (conv.state === "HANDED_TO_OPS" && conv.mode === "AGENT") {
+    reasons.push("HANDED_TO_OPS");
+  }
+  if (conv.shipment.timelineEvents.length > 0) {
+    reasons.push("ABUSIVE");
+  }
+  if (conv.shipment.outboxActions.some((o) => o.status === "FAILED")) {
+    reasons.push("FAILED_WRITE");
+  }
+  if (
+    conv.shipment.outboxActions.some(
+      (o) => o.status === "PENDING" && o.createdAt <= staleCutoff,
+    )
+  ) {
+    reasons.push("STALE_PENDING");
+  }
+  return reasons;
+}
+
 export async function getOpsListData(filters: OpsListFilters = {}) {
   const now = new Date();
   const staleCutoff = new Date(now.getTime() - 30 * 60_000);
@@ -333,39 +399,63 @@ export async function getOpsListData(filters: OpsListFilters = {}) {
     filters.from,
     filters.to,
   );
+  const pageSize = Math.min(
+    Math.max(filters.pageSize ?? OPS_DEFAULT_PAGE_SIZE, 1),
+    100,
+  );
+  const page = Math.max(filters.page ?? 1, 1);
 
-  const [metrics, rawConvs, distinctBrands, distinctReasons] = await Promise.all([
+  const baseWhere: Prisma.ConversationWhereInput = {
+    ...(filters.status ? { state: filters.status } : {}),
+    ...(filters.language ? { language: filters.language } : {}),
+    ...(filters.q
+      ? { awb: { contains: filters.q.trim(), mode: "insensitive" } }
+      : {}),
+    ...(filters.brand || filters.reason || startUtc || endExclusiveUtc
+      ? {
+          shipment: {
+            ...(filters.brand ? { brand: filters.brand } : {}),
+            ...(filters.reason ? { reasonCode: filters.reason } : {}),
+            ...(startUtc || endExclusiveUtc
+              ? {
+                  createdAt: {
+                    ...(startUtc ? { gte: startUtc } : {}),
+                    ...(endExclusiveUtc ? { lt: endExclusiveUtc } : {}),
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
+  };
+
+  const needsAttentionWhere = buildNeedsAttentionWhere(staleCutoff);
+  const listWhere: Prisma.ConversationWhereInput = filters.needsAttention
+    ? { AND: [baseWhere, needsAttentionWhere] }
+    : baseWhere;
+
+  const [
+    metrics,
+    totalCount,
+    needsAttentionCount,
+    rawConvs,
+    distinctBrands,
+    distinctReasons,
+  ] = await Promise.all([
     getOpsMetricsSql(prisma, {
       brand: filters.brand,
       from: filters.from,
       to: filters.to,
     }),
+    prisma.conversation.count({ where: listWhere }),
+    prisma.conversation.count({
+      where: { AND: [baseWhere, needsAttentionWhere] },
+    }),
     prisma.conversation.findMany({
-      where: {
-        ...(filters.status ? { state: filters.status } : {}),
-        ...(filters.language ? { language: filters.language } : {}),
-        ...(filters.q
-          ? { awb: { contains: filters.q.trim(), mode: "insensitive" } }
-          : {}),
-        ...(filters.brand || filters.reason || startUtc || endExclusiveUtc
-          ? {
-              shipment: {
-                ...(filters.brand ? { brand: filters.brand } : {}),
-                ...(filters.reason ? { reasonCode: filters.reason } : {}),
-                ...(startUtc || endExclusiveUtc
-                  ? {
-                      createdAt: {
-                        ...(startUtc ? { gte: startUtc } : {}),
-                        ...(endExclusiveUtc ? { lt: endExclusiveUtc } : {}),
-                      },
-                    }
-                  : {}),
-              },
-            }
-          : {}),
-      },
+      where: listWhere,
       orderBy: { updatedAt: "desc" },
-      take: 250,
+      skip: (page - 1) * pageSize,
+      take: pageSize,
       include: {
         shipment: {
           select: {
@@ -406,42 +496,29 @@ export async function getOpsListData(filters: OpsListFilters = {}) {
     }),
   ]);
 
-  const items: OpsListItem[] = rawConvs
-    .map((c) => {
-      const reasons: OpsListItem["needsYouReasons"] = [];
-      if (c.state === "HANDED_TO_OPS") reasons.push("HANDED_TO_OPS");
-      if (c.shipment.timelineEvents.length > 0) reasons.push("ABUSIVE");
-      if (c.shipment.outboxActions.some((o) => o.status === "FAILED")) {
-        reasons.push("FAILED_WRITE");
-      }
-      if (
-        c.shipment.outboxActions.some(
-          (o) => o.status === "PENDING" && o.createdAt <= staleCutoff,
-        )
-      ) {
-        reasons.push("STALE_PENDING");
-      }
-      const lastMsg = c.messages[0]?.createdAt ?? null;
-      return {
-        id: c.id,
-        awb: c.awb,
-        brand: c.shipment.brand,
-        reasonCode: c.shipment.reasonCode,
-        language: c.language,
-        state: c.state,
-        mode: c.mode,
-        outcome: c.outcome,
-        lastMessageAt: lastMsg ? lastMsg.toISOString() : null,
-        updatedAt: c.updatedAt.toISOString(),
-        needsYouReasons: reasons,
-      };
-    })
-    .filter((item) =>
-      filters.needsAttention ? item.needsYouReasons.length > 0 : true,
-    );
+  const items: OpsListItem[] = rawConvs.map((c) => {
+    const lastMsg = c.messages[0]?.createdAt ?? null;
+    return {
+      id: c.id,
+      awb: c.awb,
+      brand: c.shipment.brand,
+      reasonCode: c.shipment.reasonCode,
+      language: c.language,
+      state: c.state,
+      mode: c.mode,
+      outcome: c.outcome,
+      lastMessageAt: lastMsg ? lastMsg.toISOString() : null,
+      updatedAt: c.updatedAt.toISOString(),
+      needsYouReasons: getNeedsYouReasons(c, staleCutoff),
+    };
+  });
 
   return {
     items,
+    totalCount,
+    page,
+    pageSize,
+    needsAttentionCount,
     metrics,
     filterOptions: {
       brands: distinctBrands.map((b) => b.brand),

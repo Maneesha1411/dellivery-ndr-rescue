@@ -4,12 +4,16 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { formatDateTime } from "@/lib/format-time";
-import { formatReasonCode } from "@/lib/ops/format";
+import { formatReasonCode, getStatusChipClass } from "@/lib/ops/format";
 import type { OpsListItem, OpsMetrics } from "@/lib/ops/queries";
 
 interface OpsListClientProps {
   username: string;
   initialItems: OpsListItem[];
+  initialTotalCount: number;
+  initialPage: number;
+  initialPageSize: number;
+  initialNeedsAttentionCount: number;
   initialMetrics: OpsMetrics;
   filterOptions: {
     brands: string[];
@@ -56,11 +60,21 @@ const BADGE_LABELS: Record<
 export default function OpsListClient({
   username,
   initialItems,
+  initialTotalCount,
+  initialPage,
+  initialPageSize,
+  initialNeedsAttentionCount,
   initialMetrics,
   filterOptions,
 }: OpsListClientProps) {
   const router = useRouter();
   const [items, setItems] = useState<OpsListItem[]>(initialItems);
+  const [totalCount, setTotalCount] = useState<number>(initialTotalCount);
+  const [page, setPage] = useState<number>(initialPage);
+  const [pageSize] = useState<number>(initialPageSize);
+  const [needsAttentionCount, setNeedsAttentionCount] = useState<number>(
+    initialNeedsAttentionCount,
+  );
   const [metrics, setMetrics] = useState<OpsMetrics>(initialMetrics);
   const [status, setStatus] = useState("");
   const [reason, setReason] = useState("");
@@ -73,6 +87,8 @@ export default function OpsListClient({
   const [refreshing, setRefreshing] = useState(false);
   const [tabHidden, setTabHidden] = useState(false);
 
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+
   const fetchList = useCallback(async () => {
     try {
       const params = new URLSearchParams();
@@ -84,6 +100,8 @@ export default function OpsListClient({
       if (q.trim()) params.set("q", q.trim());
       if (fromDate) params.set("from", fromDate);
       if (toDate) params.set("to", toDate);
+      params.set("page", String(page));
+      params.set("pageSize", String(pageSize));
 
       const res = await fetch(`/api/ops/conversations?${params.toString()}`, {
         cache: "no-store",
@@ -95,14 +113,30 @@ export default function OpsListClient({
       if (!res.ok) return;
       const data = (await res.json()) as {
         items: OpsListItem[];
+        totalCount: number;
+        needsAttentionCount: number;
         metrics: OpsMetrics;
       };
       setItems(data.items);
+      setTotalCount(data.totalCount);
+      setNeedsAttentionCount(data.needsAttentionCount);
       setMetrics(data.metrics);
     } finally {
       setRefreshing(false);
     }
-  }, [status, reason, brand, language, needsAttention, q, fromDate, toDate, router]);
+  }, [
+    status,
+    reason,
+    brand,
+    language,
+    needsAttention,
+    q,
+    fromDate,
+    toDate,
+    page,
+    pageSize,
+    router,
+  ]);
 
   useEffect(() => {
     const initTimer = setTimeout(() => {
@@ -204,7 +238,7 @@ export default function OpsListClient({
                 {metrics.rescuedPctContacted}% of contacted)
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Target: RTO &lt; 24% (from 31%)
+                Brief goal: RTO rate 31% → &lt; 24%
               </div>
             </div>
 
@@ -290,22 +324,30 @@ export default function OpsListClient({
         <section className="bg-white border border-slate-200 rounded p-3 flex flex-wrap items-center gap-2.5 text-xs">
           <button
             type="button"
-            onClick={() => setNeedsAttention((v) => !v)}
+            onClick={() => {
+              setNeedsAttention((v) => !v);
+              setPage(1);
+            }}
             className={`px-3 py-1.5 rounded font-medium border ${
               needsAttention
                 ? "bg-amber-600 text-white border-amber-700"
                 : "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
             }`}
           >
-            {needsAttention ? "✓ Needs Attention Only" : "Needs Attention"}
+            {needsAttention
+              ? `✓ Needs Attention Only (${needsAttentionCount})`
+              : `Needs Attention (${needsAttentionCount})`}
           </button>
 
           <input
             type="text"
             placeholder="Search AWB..."
             value={q}
-            onChange={(e) => setQ(e.target.value)}
-            className="border border-slate-300 rounded px-2.5 py-1.5 text-xs w-40 bg-white"
+            onChange={(e) => {
+              setQ(e.target.value);
+              setPage(1);
+            }}
+            className="border border-slate-300 rounded px-2.5 py-1.5 text-xs w-40 bg-white text-slate-900"
           />
 
           <label className="flex items-center gap-1 text-slate-600">
@@ -314,8 +356,11 @@ export default function OpsListClient({
               type="date"
               aria-label="From date (IST)"
               value={fromDate}
-              onChange={(e) => setFromDate(e.target.value)}
-              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+              onChange={(e) => {
+                setFromDate(e.target.value);
+                setPage(1);
+              }}
+              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white text-slate-900"
             />
           </label>
 
@@ -325,19 +370,25 @@ export default function OpsListClient({
               type="date"
               aria-label="To date (IST)"
               value={toDate}
-              onChange={(e) => setToDate(e.target.value)}
-              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white"
+              onChange={(e) => {
+                setToDate(e.target.value);
+                setPage(1);
+              }}
+              className="border border-slate-300 rounded px-2 py-1 text-xs bg-white text-slate-900"
             />
           </label>
 
           <select
             aria-label="Status filter"
             value={status}
-            onChange={(e) => setStatus(e.target.value)}
-            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+            onChange={(e) => {
+              setStatus(e.target.value);
+              setPage(1);
+            }}
+            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white text-slate-900"
           >
             {STATUS_OPTIONS.map((s) => (
-              <option key={s || "all"} value={s}>
+              <option key={s || "all"} value={s} className="bg-white text-slate-900">
                 {s ? `Status: ${s}` : "All Statuses"}
               </option>
             ))}
@@ -346,12 +397,15 @@ export default function OpsListClient({
           <select
             aria-label="Reason filter"
             value={reason}
-            onChange={(e) => setReason(e.target.value)}
-            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+            onChange={(e) => {
+              setReason(e.target.value);
+              setPage(1);
+            }}
+            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white text-slate-900"
           >
-            <option value="">All Reasons</option>
+            <option value="" className="bg-white text-slate-900">All Reasons</option>
             {filterOptions.reasons.map((r) => (
-              <option key={r} value={r}>
+              <option key={r} value={r} className="bg-white text-slate-900">
                 {formatReasonCode(r)}
               </option>
             ))}
@@ -360,12 +414,15 @@ export default function OpsListClient({
           <select
             aria-label="Brand filter"
             value={brand}
-            onChange={(e) => setBrand(e.target.value)}
-            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+            onChange={(e) => {
+              setBrand(e.target.value);
+              setPage(1);
+            }}
+            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white text-slate-900"
           >
-            <option value="">All Brands</option>
+            <option value="" className="bg-white text-slate-900">All Brands</option>
             {filterOptions.brands.map((b) => (
-              <option key={b} value={b}>
+              <option key={b} value={b} className="bg-white text-slate-900">
                 {b}
               </option>
             ))}
@@ -374,19 +431,45 @@ export default function OpsListClient({
           <select
             aria-label="Language filter"
             value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white"
+            onChange={(e) => {
+              setLanguage(e.target.value);
+              setPage(1);
+            }}
+            className="border border-slate-300 rounded px-2 py-1.5 text-xs bg-white text-slate-900"
           >
             {LANGUAGE_OPTIONS.map((l) => (
-              <option key={l || "all"} value={l}>
+              <option key={l || "all"} value={l} className="bg-white text-slate-900">
                 {l ? `Lang: ${l}` : "All Languages"}
               </option>
             ))}
           </select>
 
-          <span className="ml-auto text-slate-500">
-            Showing {items.length} conversations
-          </span>
+          <div className="ml-auto flex items-center gap-2 text-slate-600">
+            <span>
+              Showing {items.length} of {totalCount} conversations
+            </span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+              >
+                Prev
+              </button>
+              <span className="px-1.5 text-[11px] text-slate-600">
+                Page {page} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2 py-1 rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
         </section>
 
         {/* Live table */}
@@ -428,11 +511,17 @@ export default function OpsListClient({
                     <td className="py-2 px-3 text-slate-700">
                       {formatReasonCode(item.reasonCode)}
                     </td>
-                    <td className="py-2 px-3 uppercase text-slate-600">
-                      {item.language ?? "-"}
+                    <td className="py-2 px-3 text-slate-600">
+                      {item.language ? (
+                        <span className="uppercase">{item.language}</span>
+                      ) : (
+                        <span className="text-slate-400 italic">auto</span>
+                      )}
                     </td>
                     <td className="py-2 px-3">
-                      <span className="inline-block px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-medium">
+                      <span
+                        className={`inline-block px-1.5 py-0.5 rounded border font-medium ${getStatusChipClass(item.state)}`}
+                      >
                         {item.state}
                       </span>
                       {item.mode === "HUMAN" && (

@@ -17,6 +17,10 @@ async function OpsListLoader() {
     <OpsListClient
       username={session.username}
       initialItems={data.items}
+      initialTotalCount={data.totalCount}
+      initialPage={data.page}
+      initialPageSize={data.pageSize}
+      initialNeedsAttentionCount={data.needsAttentionCount}
       initialMetrics={data.metrics}
       filterOptions={data.filterOptions}
     />

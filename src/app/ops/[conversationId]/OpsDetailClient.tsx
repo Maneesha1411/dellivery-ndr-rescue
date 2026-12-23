@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { formatDateTime, formatTime } from "@/lib/format-time";
-import { formatReasonCode } from "@/lib/ops/format";
+import { formatReasonCode, getStatusChipClass } from "@/lib/ops/format";
 
 interface DetailData {
   id: string;
@@ -227,7 +227,9 @@ export default function OpsDetailClient({
           </Link>
           <span className="text-slate-300">|</span>
           <span className="font-mono font-semibold text-sm">{detail.awb}</span>
-          <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-medium">
+          <span
+            className={`px-2 py-0.5 rounded border font-medium ${getStatusChipClass(detail.state)}`}
+          >
             {detail.state}
           </span>
           <span
@@ -250,7 +252,7 @@ export default function OpsDetailClient({
         <section className="lg:col-span-6 bg-white border border-slate-200 rounded flex flex-col h-[calc(100vh-110px)]">
           <div className="px-4 py-2.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
             <div className="text-xs font-semibold text-slate-700">
-              Conversation ({detail.language ?? "en"})
+              Conversation ({detail.language ?? "auto"})
             </div>
             <div className="flex items-center gap-2">
               {detail.optedOut ? (

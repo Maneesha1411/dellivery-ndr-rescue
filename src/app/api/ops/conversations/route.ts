@@ -17,6 +17,13 @@ export async function GET(req: Request) {
   const q = url.searchParams.get("q") || undefined;
   const from = url.searchParams.get("from") || undefined;
   const to = url.searchParams.get("to") || undefined;
+  const rawPage = Number(url.searchParams.get("page") || "1");
+  const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+  const rawPageSize = url.searchParams.get("pageSize");
+  const pageSize =
+    rawPageSize && Number.isFinite(Number(rawPageSize))
+      ? Math.floor(Number(rawPageSize))
+      : undefined;
 
   const data = await getOpsListData({
     status,
@@ -27,6 +34,8 @@ export async function GET(req: Request) {
     q,
     from,
     to,
+    page,
+    pageSize,
   });
 
   return NextResponse.json(data);
