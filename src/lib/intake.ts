@@ -153,9 +153,11 @@ export async function runIntake(
   const totalStartMs = Date.now();
   const cursor = await db.intakeCursor.findUnique({ where: { id: cursorId } });
   const storedPage = cursor?.lastPage ?? 1;
-  const startPage = Math.max(1, storedPage - 1);
+  const startPage = 1;
+  const backlogStart = storedPage > 1 ? Math.max(2, storedPage - 1) : 2;
 
   let page: number | null = startPage;
+  let readingBacklog = false;
   let pagesRead = 0;
   let lastPageRead = startPage;
   let nextCursorPage = storedPage;
@@ -349,8 +351,16 @@ export async function runIntake(
       break;
     }
 
-    nextCursorPage = page;
-    page = res.next_page;
+    if (!readingBacklog) {
+      readingBacklog = true;
+      page = res.next_page === 2 ? backlogStart : res.next_page;
+      if (backlogStart === 2) {
+        nextCursorPage = 2;
+      }
+    } else {
+      nextCursorPage = page;
+      page = res.next_page;
+    }
   }
 
   await db.intakeCursor.upsert({

@@ -66,6 +66,12 @@ export interface OpsMetrics {
   handedToOps: number;
   optedOut: number;
   notContactedYet: number;
+  newNdrsContacted: number;
+  medianContactMin: number | null;
+  contactedWithin30mPct: number;
+  backlogCount: number;
+  backlogContacted: number;
+  backlogMedianContactMin: number | null;
   medianResolveMin: number | null;
   llmCalls: number;
   llmCostInr: number;
@@ -83,6 +89,12 @@ export interface RawSqlMetricsRow {
   handed_to_ops: number;
   opted_out: number;
   not_contacted_yet: number;
+  new_ndrs_contacted: number;
+  median_contact_min: number | null;
+  contacted_within_30m_pct: number;
+  backlog_count: number;
+  backlog_contacted: number;
+  backlog_median_contact_min: number | null;
   median_resolve_min: number | null;
   rescued_count: number;
   rto_confirmed: number;
@@ -97,17 +109,31 @@ export interface RawSqlMetricsRow {
 
 export async function getOpsMetricsSql(
   db: Pick<PrismaClient, "$queryRaw">,
-  filters: { brand?: string; from?: string; to?: string } = {},
+  filters: { brand?: string; from?: string; to?: string; goLiveAt?: Date } = {},
 ): Promise<OpsMetrics> {
   const brand = filters.brand?.trim() || null;
   const { startUtc, endExclusiveUtc } = istDateRangeToUtc(
     filters.from,
     filters.to,
   );
+  const envGoLiveRaw = process.env.GO_LIVE_AT?.trim();
+  const envGoLiveDate =
+    filters.goLiveAt ??
+    (envGoLiveRaw && !Number.isNaN(Date.parse(envGoLiveRaw))
+      ? new Date(envGoLiveRaw)
+      : null);
 
   const rows = await db.$queryRaw<RawSqlMetricsRow[]>`
-    WITH filtered_shipments AS (
-      SELECT awb
+    WITH go_live AS (
+      SELECT COALESCE(
+        ${envGoLiveDate}::timestamptz,
+        (SELECT MIN("createdAt") FROM "Shipment"),
+        (SELECT MIN("updatedAt") FROM "IntakeCursor"),
+        NOW()
+      ) AS go_live_at
+    ),
+    filtered_shipments AS (
+      SELECT awb, "attemptedAt"
       FROM "Shipment"
       WHERE (${brand}::text IS NULL OR brand = ${brand})
         AND (${startUtc}::timestamptz IS NULL OR "createdAt" >= ${startUtc})
@@ -119,9 +145,39 @@ export async function getOpsMetricsSql(
         COUNT(*) FILTER (WHERE c."lastCustomerAt" IS NOT NULL)::int AS replied,
         COUNT(*) FILTER (WHERE c."state" = 'HANDED_TO_OPS')::int AS handed_to_ops,
         COUNT(*) FILTER (WHERE c."state" = 'OPTED_OUT')::int AS opted_out,
-        COUNT(*) FILTER (WHERE c."state" = 'INIT' AND c."mode" = 'AGENT')::int AS not_contacted_yet
+        COUNT(*) FILTER (WHERE c."state" = 'INIT' AND c."mode" = 'AGENT')::int AS not_contacted_yet,
+        COUNT(*) FILTER (
+          WHERE c."openedAt" IS NOT NULL AND fs."attemptedAt" >= gl.go_live_at
+        )::int AS new_ndrs_contacted,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (
+          ORDER BY EXTRACT(EPOCH FROM (c."openedAt" - fs."attemptedAt")) / 60.0
+        ) FILTER (
+          WHERE c."openedAt" IS NOT NULL AND fs."attemptedAt" >= gl.go_live_at
+        ) AS median_contact_min,
+        CASE
+          WHEN COUNT(*) FILTER (WHERE c."openedAt" IS NOT NULL AND fs."attemptedAt" >= gl.go_live_at) > 0
+            THEN ROUND(
+              (COUNT(*) FILTER (
+                WHERE c."openedAt" IS NOT NULL
+                  AND fs."attemptedAt" >= gl.go_live_at
+                  AND c."openedAt" <= fs."attemptedAt" + INTERVAL '30 minutes'
+              )::numeric / COUNT(*) FILTER (WHERE c."openedAt" IS NOT NULL AND fs."attemptedAt" >= gl.go_live_at)) * 100,
+              1
+            )::double precision
+          ELSE 0
+        END AS contacted_within_30m_pct,
+        (SELECT COUNT(*)::int FROM filtered_shipments fs2, go_live gl2 WHERE fs2."attemptedAt" < gl2.go_live_at) AS backlog_count,
+        COUNT(*) FILTER (
+          WHERE c."openedAt" IS NOT NULL AND fs."attemptedAt" < gl.go_live_at
+        )::int AS backlog_contacted,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (
+          ORDER BY EXTRACT(EPOCH FROM (c."openedAt" - fs."attemptedAt")) / 60.0
+        ) FILTER (
+          WHERE c."openedAt" IS NOT NULL AND fs."attemptedAt" < gl.go_live_at
+        ) AS backlog_median_contact_min
       FROM "Conversation" c
       INNER JOIN filtered_shipments fs ON fs.awb = c.awb
+      CROSS JOIN go_live gl
     ),
     first_outcome AS (
       SELECT
@@ -171,6 +227,12 @@ export async function getOpsMetricsSql(
       cs.handed_to_ops,
       cs.opted_out,
       cs.not_contacted_yet,
+      cs.new_ndrs_contacted,
+      cs.median_contact_min,
+      cs.contacted_within_30m_pct,
+      cs.backlog_count,
+      cs.backlog_contacted,
+      cs.backlog_median_contact_min,
       (
         SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY resolve_min)
         FROM resolve_times
@@ -212,6 +274,12 @@ export async function getOpsMetricsSql(
       handedToOps: 0,
       optedOut: 0,
       notContactedYet: 0,
+      newNdrsContacted: 0,
+      medianContactMin: null,
+      contactedWithin30mPct: 0,
+      backlogCount: 0,
+      backlogContacted: 0,
+      backlogMedianContactMin: null,
       medianResolveMin: null,
       llmCalls: 0,
       llmCostInr: 0,
@@ -234,6 +302,16 @@ export async function getOpsMetricsSql(
     handedToOps: Number(row.handed_to_ops),
     optedOut: Number(row.opted_out),
     notContactedYet: Number(row.not_contacted_yet),
+    newNdrsContacted: Number(row.new_ndrs_contacted),
+    medianContactMin:
+      row.median_contact_min !== null ? Number(row.median_contact_min) : null,
+    contactedWithin30mPct: Number(row.contacted_within_30m_pct),
+    backlogCount: Number(row.backlog_count),
+    backlogContacted: Number(row.backlog_contacted),
+    backlogMedianContactMin:
+      row.backlog_median_contact_min !== null
+        ? Number(row.backlog_median_contact_min)
+        : null,
     medianResolveMin:
       row.median_resolve_min !== null ? Number(row.median_resolve_min) : null,
     llmCalls: Number(row.llm_calls),

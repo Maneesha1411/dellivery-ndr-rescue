@@ -103,7 +103,10 @@ export function detectLanguage(text: string): Language {
 }
 
 /**
- * Determines the opening language from shipment.preferredLanguage or city.
+ * Determines the opening language from shipment.preferredLanguage (hi, en, ta, hinglish)
+ * when present — so explicit "hi" opens in Devanagari Hindi — and falls back to the city
+ * rule (Chennai/Coimbatore -> ta, Delhi/Lucknow/Patna/Jaipur -> hinglish, others -> en)
+ * only when preferredLanguage is null.
  */
 export function openingLanguage(shipment: {
   preferredLanguage?: string | null;

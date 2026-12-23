@@ -295,4 +295,39 @@ describe("runIntake", () => {
     expect(sumCreated).toBe(result.created);
     expect(sumUpdated).toBe(result.updated);
   });
+
+  it("always reads page 1 first for new NDRs before continuing the backlog cursor", async () => {
+    const db = createFakeDb();
+    await db.intakeCursor.upsert({
+      where: { id: "default" },
+      create: { id: "default", lastPage: 5 },
+      update: { lastPage: 5 },
+    });
+
+    const pagesCalled: number[] = [];
+    const client: IntakeClient = {
+      async listNdrPage(page) {
+        pagesCalled.push(page);
+        return {
+          data: [makeNdr(`AWB_P${page}`)],
+          page,
+          per_page: 1,
+          total: 10,
+          next_page: page + 1,
+        };
+      },
+    };
+
+    const res = await runIntake({
+      client,
+      db,
+      maxPages: 3,
+      perPage: 1,
+      log: () => {},
+    });
+
+    expect(pagesCalled).toEqual([1, 4, 5]);
+    expect(res.nextCursorPage).toBe(5);
+    expect(db.shipments.has("AWB_P1")).toBe(true);
+  });
 });

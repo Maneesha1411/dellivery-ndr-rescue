@@ -242,15 +242,30 @@ export default function OpsListClient({
 
             <div>
               <div className="text-[11px] text-slate-500 uppercase font-medium">
-                Median Resolve Time
+                Median Resolve &amp; 1st Contact
               </div>
               <div className="font-semibold text-sm mt-0.5">
                 {metrics.medianResolveMin !== null
                   ? `${metrics.medianResolveMin.toFixed(1)} min`
-                  : "n/a"}
+                  : "n/a"}{" "}
+                <span className="text-xs font-normal text-slate-600">
+                  (Target: &lt; 2h)
+                </span>
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Target: &lt; 120 min (&lt; 2h)
+                New NDRs since go-live ({metrics.newNdrsContacted} contacted):{" "}
+                {metrics.medianContactMin !== null
+                  ? `${metrics.medianContactMin.toFixed(1)} min`
+                  : "n/a"}{" "}
+                · {metrics.contactedWithin30mPct}% &le; 30m (Target: &lt; 30m)
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                Backlog at go-live: {metrics.backlogCount} ({metrics.backlogContacted}{" "}
+                contacted, median{" "}
+                {metrics.backlogMedianContactMin !== null
+                  ? `${metrics.backlogMedianContactMin.toFixed(1)} min`
+                  : "n/a"}
+                )
               </div>
             </div>
 

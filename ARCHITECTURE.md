@@ -94,6 +94,17 @@ See [rate-limit-budget.md](file:///c:/projects/dellivery-ndr-rescue/docs/rate-li
 - **Token bucket in Postgres:** `30 req/min` per TMS key in `rate_limit_buckets`, honoring `429 Retry-After`.
 - **Priority lanes:** `interactive` turns can use all 30 tokens; `background` cron ticks only acquire a token if `>= 10` tokens remain afterwards, stopping cleanly if capacity runs out.
 - **60s tick budget:** `runCronTick` stops cleanly at `60,000 ms` between pages/items.
+- **Steady state vs. one-time 2,000-NDR backlog:**
+  - Every tick always reads **page 1 first** (newest `attempted_at`) before advancing the backlog cursor (`pages 2..40`), and `sendPendingOpenings` processes `INIT` conversations newest `attemptedAt` first so fresh NDRs are never stuck behind the backlog.
+  - At `30 req/min` (`20` background tokens/min with `10` reserved for live turns) and a **15-minute cron** (`4` ticks/hour × `20` openings/tick = **~80 openings/hour**), steady-state new NDRs (the 2,000 events in `data/ndr_events.jsonl` span ~120 hours ≈ **17 new NDRs/hour**) are contacted within 15–30 minutes, while the initial 2,000-NDR backlog drains in ~25 hours (or ~100 minutes at a 1-minute cron).
+  - **Production changes:** add TMS webhooks for new NDRs (with page-1 polling fallback), run a 1-minute cron or dedicated worker, and use a paid DB tier with larger connection pools and no serverless cold-start limits.
+
+---
+
+## Opening Language
+
+- `openingLanguage()` in [language.ts](file:///c:/projects/dellivery-ndr-rescue/src/lib/agent/language.ts) uses `customer.preferred_language` (`hi`, `en`, `ta`, `hinglish`) when present, and falls back to the city rule (`Chennai`/`Coimbatore` → `ta`; `Delhi`/`Lucknow`/`Patna`/`Jaipur` → `hinglish`; others → `en`) **only** when `preferred_language` is `null`.
+- When `preferred_language` is `"hi"`, the opening is sent in **Devanagari Hindi (`hi`)** to honor the customer's explicit preference (e.g., older UP/Bihar customers), whereas North Indian customers with `preferred_language: null` open in Hinglish; `resolveReplyLanguage()` then switches to whichever language/script the customer replies in.
 
 ---
 

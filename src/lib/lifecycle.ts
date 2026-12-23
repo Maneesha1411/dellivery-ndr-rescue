@@ -49,7 +49,9 @@ export interface LifecycleDb {
       };
       select?: Record<string, boolean>;
       take?: number;
-      orderBy?: { createdAt: "asc" | "desc" };
+      orderBy?:
+        | { createdAt: "asc" | "desc" }
+        | { shipment: { attemptedAt: "asc" | "desc" } };
     }): Promise<LifecycleConversationRow[]>;
     updateMany(args: {
       where: Record<string, unknown>;
@@ -147,7 +149,7 @@ export async function sendPendingOpenings(options: {
       },
     },
     take: limit,
-    orderBy: { createdAt: "asc" },
+    orderBy: { shipment: { attemptedAt: "desc" } },
   });
 
   if (pending.length === 0) {

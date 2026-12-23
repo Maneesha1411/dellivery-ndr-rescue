@@ -1798,4 +1798,62 @@ describe("automated end-to-end conversation scenarios", () => {
       ],
     });
   });
+
+  it("33. preferredLanguage 'hi' opens in Hindi script regardless of city, then switches to customer's reply language", async () => {
+    expect(openingLanguage({ preferredLanguage: "hi", city: "Mumbai" })).toBe("hi");
+    expect(openingLanguage({ preferredLanguage: null, city: "Lucknow" })).toBe("hinglish");
+    expect(openingLanguage({ preferredLanguage: null, city: "Chennai" })).toBe("ta");
+    expect(openingLanguage({ preferredLanguage: null, city: "Mumbai" })).toBe("en");
+
+    await runScenario({
+      name: "preferredLanguage hi opens in Devanagari, switches on Hinglish reply",
+      ndr: {
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "Wakefit",
+        paymentMode: "COD",
+        preferredLanguage: "hi",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer: "parso subah",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_reattempt",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "haan",
+          expectState: "DONE",
+          expectTemplate: "done_reattempt",
+          expectLang: "hinglish",
+          expectTmsWrite: {
+            action: "reattempt",
+            payloadMatch: { date: "2026-12-24", slot: "morning" },
+          },
+        },
+      ],
+    });
+  });
+
+  it("34. sendPendingOpenings queries INIT conversations ordered by newest attemptedAt first", async () => {
+    let capturedOrderBy: unknown;
+    const db: LifecycleDb = {
+      conversation: {
+        async count() { return 0; },
+        async findMany({ orderBy }) {
+          capturedOrderBy = orderBy;
+          return [];
+        },
+        async updateMany() { return { count: 0 }; },
+      },
+      shipment: { async update() {} },
+      optOut: { async findMany() { return []; } },
+      timelineEvent: { async findFirst() { return null; }, async create() {} },
+      message: { async create() {} },
+    };
+
+    await sendPendingOpenings({ db, limit: 20 });
+    expect(capturedOrderBy).toEqual({ shipment: { attemptedAt: "desc" } });
+  });
 });

@@ -280,6 +280,12 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
             handed_to_ops: 1,
             opted_out: 1,
             not_contacted_yet: 6,
+            new_ndrs_contacted: 2,
+            median_contact_min: 12.0,
+            contacted_within_30m_pct: 100.0,
+            backlog_count: 8,
+            backlog_contacted: 2,
+            backlog_median_contact_min: 240.0,
             median_resolve_min: null,
             rescued_count: 0,
             rto_confirmed: 0,
@@ -302,7 +308,13 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
     expect(capturedSql).toContain("PERCENTILE_CONT(0.5)");
     expect(capturedSql).toContain("COUNT(DISTINCT o.awb)");
     expect(capturedSql).toContain('MIN(COALESCE(o."doneAt", o."updatedAt"))');
+    expect(capturedSql).toContain("go_live_at");
+    expect(capturedSql).toContain('fs."attemptedAt" >= gl.go_live_at');
+    expect(capturedSql).toContain('fs."attemptedAt" < gl.go_live_at');
     expect(capturedSql).toContain("CASE");
+    expect(zeroMetrics.newNdrsContacted).toBe(2);
+    expect(zeroMetrics.backlogCount).toBe(8);
+    expect(zeroMetrics.backlogMedianContactMin).toBe(240);
     expect(zeroMetrics.inrPerRescue).toBeNull();
     expect(zeroMetrics.rescuedPctAll).toBe(0);
     expect(zeroMetrics.rescuedPctContacted).toBe(0);
@@ -320,6 +332,12 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
           handed_to_ops: 1,
           opted_out: 1,
           not_contacted_yet: 10,
+          new_ndrs_contacted: 4,
+          median_contact_min: 8.5,
+          contacted_within_30m_pct: 90.0,
+          backlog_count: 16,
+          backlog_contacted: 6,
+          backlog_median_contact_min: 180.0,
           median_resolve_min: 14.5,
           rescued_count: 5,
           rto_confirmed: 1,
@@ -339,6 +357,12 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
     expect(metrics.rescuedCount).toBe(5);
     expect(metrics.rescuedPctAll).toBe(25);
     expect(metrics.rescuedPctContacted).toBe(50);
+    expect(metrics.newNdrsContacted).toBe(4);
+    expect(metrics.medianContactMin).toBe(8.5);
+    expect(metrics.contactedWithin30mPct).toBe(90);
+    expect(metrics.backlogCount).toBe(16);
+    expect(metrics.backlogContacted).toBe(6);
+    expect(metrics.backlogMedianContactMin).toBe(180);
     expect(metrics.medianResolveMin).toBe(14.5);
     expect(metrics.inrPerRescue).toBe(0.1);
   });
