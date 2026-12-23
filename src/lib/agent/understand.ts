@@ -92,16 +92,17 @@ const NOT_ORDERED_PATTERNS = [
 ];
 
 const RETURN_PATTERNS = [
-  /\b(?:cancel it|cancel karo|cancel order|return it|don't want it|do not want|no longer want)\b/i,
-  /\b(?:nahi chahiye|wapas le jao|wapas karo)\b/i,
-  /अब नहीं चाहिए|वापस ले जाइए|रद्द कीजिए/,
-  /வேண்டாம்|திரும்பப் பெறுங்கள்|ரத்து செய்யுங்கள்/,
+  /\b(?:cancel\s+(?:it|the\s+order|the\s+parcel|order|this)|return\s+(?:it|the\s+order|the\s+parcel|order|this)|don't\s+want|do\s+not\s+want|no\s+longer\s+want|send\s+it\s+back)\b/i,
+  /\b(?:nahi\s+chahiye|nahi\s+lena|wapas\s+le\s+jao|wapas\s+karo|wapas\s+bhej|cancel\s+kar|return\s+kar)\b/i,
+  /नहीं चाहिए|वापस ले जाइए|वापस कीजिए|वापस कर दो|रद्द कीजिए|रद्द करें/,
+  /வேண்டாம்|திரும்பப் பெறுங்கள்|திருப்பி அனுப்புங்கள்|திருப்பி எடுத்துக் கொள்ளுங்கள்|ரத்து செய்யுங்கள்/,
 ];
 
 const PAY_ONLINE_PATTERNS = [
-  /\b(?:pay online|online pay|upi|payment link|prepaid)\b/i,
-  /ऑनलाइन भुगतान/,
-  /ஆன்லைனில்/,
+  /\b(?:pay\s+online|online\s+pay|online\s+payment|switch\s+to\s+online|pay\s+by\s+(?:card|upi|gpay|phonepe)|upi|payment\s+link|prepaid)\b/i,
+  /\b(?:online\s+bhejo|upi\s+se|gpay\s+se|phonepe\s+se|card\s+se|prepaid\s+kar)\b/i,
+  /ऑनलाइन भुगतान|ऑनलाइन पेमेंट|ऑनलाइन\s*pay|यूपीआई|भुगतान लिंक|प्रीपेड/i,
+  /ஆன்லைன்|ஆன்லைனில்|யுபிஐ|கட்டண இணைப்பு|ப்ரீபெய்ட்/,
 ];
 
 const CONFIRM_YES_PATTERNS = [
@@ -118,17 +119,19 @@ const DELIVERY_CONTEXT_REGEX =
   /\b(?:deliver|delivery|reschedule|reattempt|come|send|works|theek hai|bhej|aa jao)\b|भेज|आ जाइए|வாருங்கள்|அனுப்புங்கள்/i;
 
 function extractDayOffset(text: string): 0 | 1 | 2 | 3 | undefined {
+  // "aaj kal" / "आज कल" means "nowadays", not today/tomorrow
+  const cleaned = text.replace(/\baaj\s*kal\b|आज\s*कल/gi, "");
   // Check 2-day phrases before 1-day phrases (e.g. "day after tomorrow" before "tomorrow", "நாளை மறுநாள்" before "நாளை")
   if (
-    /\b(?:day after tomorrow|parso)\b/i.test(text) ||
-    /परसों|நாளை மறுநாள்/.test(text)
+    /\b(?:day after tomorrow|parso)\b/i.test(cleaned) ||
+    /परसों|நாளை மறுநாள்/.test(cleaned)
   ) {
     return 2;
   }
-  if (/\b(?:tomorrow|kal)\b/i.test(text) || /कल|நாளை/.test(text)) {
+  if (/\b(?:tomorrow|kal)\b/i.test(cleaned) || /कल|நாளை/.test(cleaned)) {
     return 1;
   }
-  if (/\b(?:today|aaj)\b/i.test(text) || /आज|இன்று/.test(text)) {
+  if (/\b(?:today|aaj)\b/i.test(cleaned) || /आज|இன்று/.test(cleaned)) {
     return 0;
   }
   return undefined;
@@ -150,19 +153,19 @@ function extractSlot(
 }
 
 const ADDRESS_INTRO_REGEX =
-  /^(?:(?:the\s+)?address\s+is\s+wrong\.?\s*(?:it\s+is)?|address\s+galat\s+hai\.?|ghar\s+ka\s+number\s+missing\s+tha\.?|house\s+no\.?\s+is\s+missing\.?\s*(?:full\s+address:)?|new\s+address:?|full\s+address:?|पता\s+गलत\s+है[।.]?|முகவரி\s+தவறு\.?)\s*/i;
+  /^(?:please\s+update\s+(?:my\s+)?address[.:,\s]*|my\s+new\s+address\s+is[.:,\s]*|(?:the\s+)?address\s+is\s+wrong[.\s]*(?:it\s+is[.:,\s]*)?|new\s+address(?:\s+is)?[.:,\s]*|full\s+address[.:,\s]*|address\s+is[.:,\s]*|address\s+galat\s+hai[.\s]*|ghar\s+ka\s+number\s+missing\s+tha[.\s]*|house\s+no\.?\s+is\s+missing[.\s]*(?:full\s+address[.:,\s]*)?|naya\s+address(?:\s+hai)?[.:,\s]*|mera\s+address(?:\s+hai)?[.:,\s]*|नया\s+पता[।.:,\s]*|मेरा\s+पता[।.:,\s]*|पता\s+गलत\s+है[।.:,\s]*|புதிய\s+முகவரி[.:,\s]*|என்\s+முகவரி[.:,\s]*|முகவரி\s+தவறு[.:,\s]*)+/i;
 
 const ADDRESS_SIGNAL_REGEX =
-  /\b(?:address|flat|house|plot|sector|lane|colony|apartments|landmark|pincode|pin|near|ke paas)\b|पता|पिनकोड|के पास|முகவரி|பின்கோடு|அருகில்/i;
+  /\b(?:address|flat|house|plot|sector|lane|colony|apartments|landmark|pincode|pin|near|ke paas)\b|पता|पिनकोड|के पास|मकान|फ्लैट|गली|முகவரி|பின்கோடு|அருகில்|தெரு|நகர்/i;
 
 const ADDRESS_CHANGE_REQUEST_PATTERNS = [
   /\b(?:change|changed|update|updated|wrong|correct)\b.*\baddress\b|\baddress\b.*\b(?:change|changed|update|updated|wrong|galat|badalna|badal)\b/i,
-  /पता\s*(?:बदलना|बदल|गलत|सही)/,
-  /(?:முகவரி|address)\s*(?:மாற்ற|தவறு|சரி)/i,
+  /पता\s*(?:बदलना|बदल|अपडेट|गलत|सही)/,
+  /(?:முகவரி|address)\s*(?:மாற்ற|அப்டேட்|தவறு|சரி)/i,
 ];
 
 const ACTUAL_ADDRESS_REGEX =
-  /\b(?:flat|house|plot|h\.?\s*no|door|room|apt|apartment|bldg|building|floor|block|sector|phase|lane|road|rd|street|st|cross|main|nagar|colony|vihar|enclave|extension|park|tower|[A-Z]-\d{1,4})\b|\b\d{1,4}\s*,/i;
+  /\b(?:flat|house|plot|h\.?\s*no|door|room|apt|apartment|bldg|building|floor|block|sector|phase|lane|road|rd|street|st|cross|main|nagar|colony|vihar|enclave|extension|park|tower|[A-Z]-\d{1,4})\b|\b\d{1,4}\s*,|मकान|फ्लैट|गली|नगर|रोड|மனை|தெரு|நகர்|சாலை/i;
 
 function parseAddress(text: string): {
   line1?: string;
@@ -181,7 +184,12 @@ function parseAddress(text: string): {
     return null;
   }
 
-  let body = text.trim().replace(ADDRESS_INTRO_REGEX, "").trim();
+  let body = text.trim();
+  const colonLead = body.match(/^([^:\r\n]{1,60}):\s*(.+)$/);
+  if (colonLead && !/\d{5,7}/.test(colonLead[1])) {
+    body = colonLead[2].trim();
+  }
+  body = body.replace(ADDRESS_INTRO_REGEX, "").trim();
 
   // Strip trailing pincode clause when at end of string
   body = body
@@ -228,7 +236,97 @@ function parseAddress(text: string): {
   };
 }
 
-export function understandWithRules(text: string): {
+type WeekdayCode = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
+const WEEKDAY_PATTERNS: Array<{ re: RegExp; code: WeekdayCode }> = [
+  { re: /\b(?:mon(?:day)?|somva?a?r)\b|सोमवार|திங்கள்(?:கிழமை)?/i, code: "mon" },
+  { re: /\b(?:tue(?:sday)?|mangalva?a?r)\b|मंगलवार|செவ்வாய்(?:கிழமை)?/i, code: "tue" },
+  { re: /\b(?:wed(?:nesday)?|budhva?a?r)\b|बुधवार|புதன்(?:கிழமை)?/i, code: "wed" },
+  { re: /\b(?:thu(?:rsday)?|guruva?a?r|brihaspativa?a?r)\b|गुरुवार|बृहस्पतिवार|வியாழன்(?:கிழமை)?/i, code: "thu" },
+  { re: /\b(?:fri(?:day)?|shukrava?a?r)\b|शुक्रवार|வெள்ளி(?:கிழமை)?/i, code: "fri" },
+  { re: /\b(?:sat(?:urday)?|shaniva?a?r)\b|शनिवार|சனி(?:க்கிழமை)?/i, code: "sat" },
+  { re: /\b(?:sun(?:day)?|raviva?a?r|itva?a?r)\b|रविवार|इतवार|ஞாயிறு|ஞாயிற்றுக்கிழமை/i, code: "sun" },
+];
+
+const MONTH_MAP: Record<string, number> = {
+  jan: 1, january: 1, "जनवरी": 1, "ஜனவரி": 1,
+  feb: 2, february: 2, "फ़रवरी": 2, "फरवरी": 2, "பிப்ரவரி": 2,
+  mar: 3, march: 3, "मार्च": 3, "மார்ச்": 3,
+  apr: 4, april: 4, "अप्रैल": 4, "ஏப்ரல்": 4,
+  may: 5, "मई": 5, "மே": 5,
+  jun: 6, june: 6, "जून": 6, "ஜூன்": 6,
+  jul: 7, july: 7, "जुलाई": 7, "ஜூலை": 7,
+  aug: 8, august: 8, "अगस्त": 8, "ஆகஸ்ட்": 8,
+  sep: 9, sept: 9, september: 9, "सितंबर": 9, "செப்டம்பர்": 9,
+  oct: 10, october: 10, "अक्टूबर": 10, "अक्तूबर": 10, "அக்டோபர்": 10,
+  nov: 11, november: 11, "नवंबर": 11, "நவம்பர்": 11,
+  dec: 12, december: 12, "दिसंबर": 12, "டிசம்பர்": 12,
+};
+
+const MONTH_TOKEN_PATTERN = Object.keys(MONTH_MAP)
+  .sort((a, b) => b.length - a.length)
+  .join("|");
+
+const DAY_MONTH_RE = new RegExp(`(\\d{1,2})\\s*(${MONTH_TOKEN_PATTERN})`, "i");
+const MONTH_DAY_RE = new RegExp(`(${MONTH_TOKEN_PATTERN})\\s*(\\d{1,2})`, "i");
+
+function extractWeekday(text: string): WeekdayCode | undefined {
+  for (const { re, code } of WEEKDAY_PATTERNS) {
+    if (re.test(text)) return code;
+  }
+  return undefined;
+}
+
+function extractExplicitDateIso(
+  text: string,
+  istToday: ReturnType<typeof getIstTodayInfo>,
+): string | undefined {
+  let day: number | undefined;
+  let month: number | undefined;
+
+  const dm = text.match(DAY_MONTH_RE);
+  if (dm) {
+    day = Number(dm[1]);
+    month = MONTH_MAP[dm[2].toLowerCase()] ?? MONTH_MAP[dm[2]];
+  } else {
+    const md = text.match(MONTH_DAY_RE);
+    if (md) {
+      month = MONTH_MAP[md[1].toLowerCase()] ?? MONTH_MAP[md[1]];
+      day = Number(md[2]);
+    } else {
+      const slash = text.match(/\b(\d{1,2})[/-](\d{1,2})\b/);
+      if (slash) {
+        day = Number(slash[1]);
+        month = Number(slash[2]);
+      } else {
+        const tarikh = text.match(/\b(\d{1,2})\s*(?:tarikh\b|तारीख)/i);
+        if (tarikh) {
+          day = Number(tarikh[1]);
+          month =
+            day >= istToday.day
+              ? istToday.month
+              : istToday.month === 12
+                ? 1
+                : istToday.month + 1;
+        }
+      }
+    }
+  }
+
+  if (!day || !month || day < 1 || day > 31 || month < 1 || month > 12) {
+    return undefined;
+  }
+  const year =
+    month < istToday.month && istToday.month === 12
+      ? istToday.year + 1
+      : istToday.year;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+export function understandWithRules(
+  text: string,
+  now: Date = new Date(),
+): {
   intent: Intent;
   needsLlm: boolean;
 } {
@@ -288,12 +386,44 @@ export function understandWithRules(text: string): {
     return { intent: { type: "address" }, needsLlm: false };
   }
 
-  // 8. Reschedule day/slot words vs weekday/date needing LLM
-  const hasWeekdayOrDate = WEEKDAY_OR_DATE_REGEX.test(trimmed);
+  // 8. Reschedule day/slot words, weekdays, and explicit dates
   const dayOffset = extractDayOffset(trimmed);
   const slot = extractSlot(trimmed);
+  const istToday = getIstTodayInfo(now);
+  const weekday = extractWeekday(trimmed);
+  const explicitDate = extractExplicitDateIso(trimmed, istToday);
 
-  if (hasWeekdayOrDate) {
+  if (weekday !== undefined || explicitDate !== undefined) {
+    const isAmbiguousQuestion =
+      /\?/.test(trimmed) && !slot && !DELIVERY_CONTEXT_REGEX.test(trimmed);
+    const computedOffset = computeDayOffsetFromLlm(
+      {
+        type: "reschedule",
+        ...(weekday ? { weekday } : {}),
+        ...(explicitDate ? { date: explicitDate } : {}),
+      },
+      istToday,
+    );
+    if (!isAmbiguousQuestion && computedOffset !== undefined) {
+      return {
+        intent: {
+          type: "reschedule",
+          dayOffset: computedOffset,
+          ...(slot ? { slot } : {}),
+        },
+        needsLlm: false,
+      };
+    }
+    return {
+      intent: {
+        type: "reschedule",
+        ...(slot ? { slot } : {}),
+      },
+      needsLlm: true,
+    };
+  }
+
+  if (WEEKDAY_OR_DATE_REGEX.test(trimmed)) {
     return {
       intent: {
         type: "reschedule",
@@ -557,7 +687,8 @@ export async function understand(
   text: string,
   options: UnderstandOptions = {},
 ): Promise<Intent> {
-  const ruleResult = understandWithRules(text);
+  const istToday = getIstTodayInfo(options.now ?? new Date());
+  const ruleResult = understandWithRules(text, options.now ?? new Date());
   if (!ruleResult.needsLlm) {
     return ruleResult.intent;
   }
@@ -590,7 +721,6 @@ export async function understand(
   const sleep =
     options.sleep ??
     ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
-  const istToday = getIstTodayInfo(options.now ?? new Date());
   const maskedText = mask(text, options.knownPii);
 
   const modelsToTry = [primaryModel, primaryModel, fallbackModel];

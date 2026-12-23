@@ -38,6 +38,8 @@ interface CaseResult {
   failureReason?: string;
   reachedDone: boolean;
   llmCalls: LlmCallRecord[];
+  llmUnavailable: boolean;
+  llmUnavailableFallback?: string;
 }
 
 interface DatasetSummary {
@@ -45,6 +47,7 @@ interface DatasetSummary {
   mode: "rules-only" | "hybrid";
   total: number;
   passed: number;
+  llmUnavailableCount: number;
   accuracyPct: number;
   doneCount: number;
   totalLlmCalls: number;
@@ -55,6 +58,13 @@ interface DatasetSummary {
   byAction: Record<string, { total: number; passed: number }>;
   byLanguage: Record<string, { total: number; passed: number }>;
   confusion: Record<string, Record<string, number>>;
+  llmUnavailableCases: Array<{
+    conversationId: string;
+    language: string;
+    goldAction: string;
+    predictedAction: string;
+    fallback: string;
+  }>;
   failures: Array<{
     conversationId: string;
     language: string;
@@ -94,6 +104,7 @@ function makeTimedFetch(
     calls: number;
     maxCalls: number;
     lastCallAt: number;
+    fetchErrors: number;
     capturedPrompts: string[];
   },
 ): typeof fetch {
@@ -121,10 +132,17 @@ function makeTimedFetch(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetch(input, {
+      const res = await fetch(input, {
         ...init,
         signal: controller.signal,
       });
+      if (res.status >= 500 || res.status === 429) {
+        state.fetchErrors += 1;
+      }
+      return res;
+    } catch (err) {
+      state.fetchErrors += 1;
+      throw err;
     } finally {
       clearTimeout(timer);
     }
@@ -182,9 +200,11 @@ async function evaluateRowOffline(
     geminiApiKey: string;
     fetchFn?: typeof fetch;
     capturedPrompts?: string[];
+    llmState?: { fetchErrors: number };
   },
 ): Promise<CaseResult> {
   const promptStartIdx = options.capturedPrompts?.length ?? 0;
+  const errStart = options.llmState?.fetchErrors ?? 0;
   const unserviceable = ["999999"];
   if (row.gold.must_reject_pincode) {
     unserviceable.push(row.gold.must_reject_pincode);
@@ -401,6 +421,15 @@ async function evaluateRowOffline(
     addrWrite !== undefined ||
     prepaidWrite !== undefined;
 
+  const errAfter = options.llmState?.fetchErrors ?? 0;
+  const hadLlmError = errAfter > errStart;
+  const llmUnavailable = !passed && hadLlmError;
+  const llmUnavailableFallback = llmUnavailable
+    ? writes.length === 0
+      ? `safe ${predictedAction} fallback (0 TMS writes)`
+      : `wrote ${writes.length} TMS action(s)`
+    : undefined;
+
   return {
     conversationId: row.conversation_id,
     language: row.language,
@@ -410,6 +439,8 @@ async function evaluateRowOffline(
     ...(failureReason ? { failureReason } : {}),
     reachedDone,
     llmCalls: harness.llmCalls,
+    llmUnavailable,
+    ...(llmUnavailableFallback ? { llmUnavailableFallback } : {}),
   };
 }
 
@@ -420,6 +451,7 @@ function summarizeResults(
 ): DatasetSummary {
   const total = results.length;
   const passed = results.filter((r) => r.passed).length;
+  const llmUnavailableCases: DatasetSummary["llmUnavailableCases"] = [];
   const doneCount = results.filter((r) => r.reachedDone).length;
   const allLlm = results.flatMap((r) => r.llmCalls);
   const totalLlmCalls = allLlm.length;
@@ -443,7 +475,15 @@ function summarizeResults(
     confusion[r.goldAction][r.predictedAction] =
       (confusion[r.goldAction][r.predictedAction] ?? 0) + 1;
 
-    if (!r.passed) {
+    if (r.llmUnavailable) {
+      llmUnavailableCases.push({
+        conversationId: r.conversationId,
+        language: r.language,
+        goldAction: r.goldAction,
+        predictedAction: r.predictedAction,
+        fallback: r.llmUnavailableFallback ?? "safe unclear fallback (0 TMS writes)",
+      });
+    } else if (!r.passed) {
       failures.push({
         conversationId: r.conversationId,
         language: r.language,
@@ -459,6 +499,7 @@ function summarizeResults(
     mode,
     total,
     passed,
+    llmUnavailableCount: llmUnavailableCases.length,
     accuracyPct: total > 0 ? Number(((passed / total) * 100).toFixed(2)) : 0,
     doneCount,
     totalLlmCalls,
@@ -470,6 +511,7 @@ function summarizeResults(
     byAction,
     byLanguage,
     confusion,
+    llmUnavailableCases,
     failures,
   };
 }
@@ -527,6 +569,21 @@ function formatSummaryMarkdown(s: DatasetSummary): string {
   }
   lines.push("");
 
+  lines.push(`#### LLM Unavailable (${s.llmUnavailableCases.length})`);
+  lines.push("");
+  if (s.llmUnavailableCases.length === 0) {
+    lines.push("None.");
+  } else {
+    lines.push("| Conversation ID | Language | Gold | Predicted | Bot Behaviour |");
+    lines.push("| :--- | :--- | :--- | :--- | :--- |");
+    for (const u of s.llmUnavailableCases) {
+      lines.push(
+        `| ${u.conversationId} | ${u.language} | ${u.goldAction} | ${u.predictedAction} | ${u.fallback} |`,
+      );
+    }
+  }
+  lines.push("");
+
   lines.push(`#### Failures (${s.failures.length})`);
   lines.push("");
   if (s.failures.length === 0) {
@@ -549,14 +606,14 @@ function buildComparisonMarkdown(pairs: Array<{ rules?: DatasetSummary; hybrid?:
   lines.push("# Evaluation Results Summary");
   lines.push("");
   lines.push(
-    "| Dataset | Mode | Passed / Total | Accuracy | LLM Calls / Conv | ₹ / Conv | ₹ / Rescued |",
+    "| Dataset | Mode | Passed / Total | Accuracy | LLM Unavailable | LLM Calls / Conv | ₹ / Conv | ₹ / Rescued |",
   );
-  lines.push("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const pair of pairs) {
     for (const s of [pair.rules, pair.hybrid]) {
       if (!s) continue;
       lines.push(
-        `| ${s.datasetName} | ${s.mode} | ${s.passed}/${s.total} | ${s.accuracyPct}% | ${s.llmCallsPerConv} | ₹${s.costPerConvInr.toFixed(4)} | ${
+        `| ${s.datasetName} | ${s.mode} | ${s.passed}/${s.total} | ${s.accuracyPct}% | ${s.llmUnavailableCount} | ${s.llmCallsPerConv} | ₹${s.costPerConvInr.toFixed(4)} | ${
           s.costPerRescuedInr !== null
             ? `₹${s.costPerRescuedInr.toFixed(4)}`
             : "N/A"
@@ -600,6 +657,7 @@ async function main() {
     calls: 0,
     maxCalls,
     lastCallAt: 0,
+    fetchErrors: 0,
     capturedPrompts: [] as string[],
   };
   const fetchFn = makeTimedFetch(timeoutMs, delayMs, llmState);
@@ -639,6 +697,7 @@ async function main() {
               geminiApiKey,
               fetchFn,
               capturedPrompts: llmState.capturedPrompts,
+              llmState,
             }),
           );
         }
@@ -667,7 +726,7 @@ async function main() {
     }
     if (p.hybrid) {
       console.log(
-        `[${p.hybrid.datasetName} / hybrid] ${p.hybrid.passed}/${p.hybrid.total} (${p.hybrid.accuracyPct}%) llmCalls=${p.hybrid.totalLlmCalls} cost=₹${p.hybrid.totalCostInr.toFixed(4)} failures=${p.hybrid.failures.length}`,
+        `[${p.hybrid.datasetName} / hybrid] ${p.hybrid.passed}/${p.hybrid.total} (${p.hybrid.accuracyPct}%) llm_unavailable=${p.hybrid.llmUnavailableCount} llmCalls=${p.hybrid.totalLlmCalls} cost=₹${p.hybrid.totalCostInr.toFixed(4)} failures=${p.hybrid.failures.length}`,
       );
     }
   }

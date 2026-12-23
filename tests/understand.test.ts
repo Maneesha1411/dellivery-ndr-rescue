@@ -173,7 +173,7 @@ describe("understand LLM fallback, masking, retries, and logging", () => {
     );
 
     const intent = await understand(
-      "Hi I am Rohan Sharma, call 9876543210, deliver on Wednesday morning",
+      "Hi I am Rohan Sharma, call 9876543210, hold it until I get back from my trip",
       {
         conversationId: "conv_1",
         knownPii: { name: "Rohan Sharma", phone: "9876543210" },
@@ -393,6 +393,79 @@ describe("understand LLM fallback, masking, retries, and logging", () => {
         line1: "Flat 12, MG Road",
         landmark: "SBI ATM",
         pincode: "411021",
+      },
+    });
+  });
+
+  it("handles weekdays, explicit dates, return/prepaid/address phrasings, and address lead-in stripping in rules", () => {
+    const tuesdayIst = new Date("2026-12-22T06:00:00.000Z");
+
+    // Weekdays in all 4 languages
+    expect(understandWithRules("Thursday morning", tuesdayIst).intent).toEqual({
+      type: "reschedule",
+      dayOffset: 2,
+      slot: "morning",
+    });
+    expect(understandWithRules("shukravar shaam", tuesdayIst).intent).toEqual({
+      type: "reschedule",
+      dayOffset: 3,
+      slot: "evening",
+    });
+    expect(understandWithRules("बुधवार दोपहर", tuesdayIst).intent).toEqual({
+      type: "reschedule",
+      dayOffset: 1,
+      slot: "afternoon",
+    });
+    expect(understandWithRules("வெள்ளி காலை", tuesdayIst).intent).toEqual({
+      type: "reschedule",
+      dayOffset: 3,
+      slot: "morning",
+    });
+
+    // Explicit dates
+    for (const msg of [
+      "25 Dec morning",
+      "25 December morning",
+      "25/12 morning",
+      "25 tarikh subah",
+      "25 तारीख सुबह",
+      "டிசம்பர் 25 காலை",
+    ]) {
+      expect(understandWithRules(msg, tuesdayIst).intent, msg).toEqual({
+        type: "reschedule",
+        dayOffset: 3,
+        slot: "morning",
+      });
+    }
+
+    // Ambiguous weekday question stays unclear/needsLlm
+    expect(understandWithRules("What happened on Monday?", tuesdayIst).needsLlm).toBe(
+      true,
+    );
+
+    // Address lead-in stripping (colons + phrases)
+    expect(
+      understandWithRules(
+        "My new address is: Flat 8, Rose Residency, near City Park, 400001",
+      ).intent,
+    ).toEqual({
+      type: "address",
+      address: {
+        line1: "Flat 8, Rose Residency",
+        landmark: "City Park",
+        pincode: "400001",
+      },
+    });
+    expect(
+      understandWithRules(
+        "Naya address hai Flat 4, Lake View, Temple ke paas, 560001",
+      ).intent,
+    ).toEqual({
+      type: "address",
+      address: {
+        line1: "Flat 4, Lake View",
+        landmark: "Temple",
+        pincode: "560001",
       },
     });
   });
