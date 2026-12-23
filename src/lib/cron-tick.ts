@@ -30,7 +30,7 @@ export async function runCronTick(options: CronTickOptions) {
     outboxDb,
     tmsClient,
     now = () => Date.now(),
-    budgetMs = 60_000,
+    budgetMs = Number(process.env.TICK_BUDGET_MS) || 60_000,
   } = options;
 
   const startMs = now();

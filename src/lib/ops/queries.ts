@@ -117,11 +117,13 @@ export async function getOpsMetricsSql(
     filters.to,
   );
   const envGoLiveRaw = process.env.GO_LIVE_AT?.trim();
+  if (envGoLiveRaw && Number.isNaN(Date.parse(envGoLiveRaw))) {
+    throw new Error(
+      "Invalid GO_LIVE_AT environment variable: must be a valid date/timestamp",
+    );
+  }
   const envGoLiveDate =
-    filters.goLiveAt ??
-    (envGoLiveRaw && !Number.isNaN(Date.parse(envGoLiveRaw))
-      ? new Date(envGoLiveRaw)
-      : null);
+    filters.goLiveAt ?? (envGoLiveRaw ? new Date(envGoLiveRaw) : null);
 
   const rows = await db.$queryRaw<RawSqlMetricsRow[]>`
     WITH go_live AS (

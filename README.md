@@ -49,6 +49,8 @@ Includes an authenticated `/ops` console for live triage, human takeover, PII-ma
 | `ENCRYPTION_KEY` | 32 random bytes, base64-encoded, used with AES-256-GCM to encrypt stored `TmsKey` rows. |
 | `REMINDER_AFTER_MIN` | Minutes after opening before sending one reminder (default `30`). |
 | `HANDOFF_AFTER_MIN` | Minutes after reminder before handing off to ops (default `120`). |
+| `TICK_BUDGET_MS` | Total time budget in ms for a background cron tick (default `60000`). |
+| `GO_LIVE_AT` | Optional ISO timestamp separating new NDRs from initial backlog (defaults to first intake time). |
 
 3. **Get a TMS sandbox key:**
    ```bash

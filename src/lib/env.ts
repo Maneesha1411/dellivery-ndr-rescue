@@ -22,6 +22,17 @@ export const envSchema = z.object({
     .refine((val) => Buffer.from(val, "base64").length === 32),
   REMINDER_AFTER_MIN: z.coerce.number().int().positive().default(30),
   HANDOFF_AFTER_MIN: z.coerce.number().int().positive().default(120),
+  TICK_BUDGET_MS: z.coerce.number().int().positive().default(60000),
+  GO_LIVE_AT: z
+    .string()
+    .optional()
+    .transform((val) => {
+      const trimmed = val?.trim();
+      return trimmed ? trimmed : undefined;
+    })
+    .refine((val) => val === undefined || !Number.isNaN(Date.parse(val)), {
+      message: "must be a valid date/timestamp",
+    }),
 });
 
 export type Env = z.infer<typeof envSchema>;
@@ -34,10 +45,17 @@ export function validateEnv(
 ): Env {
   const parsed = envSchema.safeParse(source);
   if (!parsed.success) {
-    const names = Array.from(
-      new Set(parsed.error.issues.map((issue) => String(issue.path[0]))),
+    const details = Array.from(
+      new Set(
+        parsed.error.issues.map((issue) => {
+          const name = String(issue.path[0]);
+          return name === "GO_LIVE_AT"
+            ? `${name} (${issue.message})`
+            : name;
+        }),
+      ),
     );
-    const message = `Missing or invalid environment variables: ${names.join(", ")}`;
+    const message = `Missing or invalid environment variables: ${details.join(", ")}`;
     console.error(message);
     throw new Error(message);
   }
