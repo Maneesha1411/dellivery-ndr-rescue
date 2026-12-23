@@ -299,11 +299,22 @@ export async function processCustomerMessage(params: {
   });
 
   let pincodeUsable: boolean | undefined;
+  let pincodeCheckedEvent:
+    | { type: "PINCODE_CHECKED"; data: Record<string, unknown> }
+    | undefined;
   const candidatePin = intent.address?.pincode;
   if (candidatePin && /^\d{6}$/.test(candidatePin)) {
     try {
       const check = await tmsClient.checkPincode(candidatePin);
       pincodeUsable = check.usable;
+      pincodeCheckedEvent = {
+        type: "PINCODE_CHECKED",
+        data: {
+          pincode: candidatePin,
+          valid: check.valid,
+          serviceable: check.serviceable,
+        },
+      };
     } catch {
       pincodeUsable = undefined;
     }
@@ -378,9 +389,13 @@ export async function processCustomerMessage(params: {
       },
     });
 
-    if (result.timelineEvents.length > 0) {
+    const txTimelineEvents = [
+      ...(pincodeCheckedEvent ? [pincodeCheckedEvent] : []),
+      ...result.timelineEvents,
+    ];
+    if (txTimelineEvents.length > 0) {
       await tx.timelineEvent.createMany({
-        data: result.timelineEvents.map((e) => ({
+        data: txTimelineEvents.map((e) => ({
           awb: shipment.awb,
           type: e.type,
           data: e.data as never,

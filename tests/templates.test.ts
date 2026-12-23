@@ -93,4 +93,49 @@ describe("agent templates", () => {
     expect(withoutLink).toContain("send your payment link shortly");
     expect(withoutLink).not.toContain("{paymentLink}");
   });
+
+  it("uses Devanagari script for hi and Tamil script for ta across every template key", () => {
+    const ALLOWED_LATIN_TOKENS = new Set([
+      "STOP",
+      "COD",
+      "prepaid",
+      "opt",
+      "out",
+      "landmark",
+    ]);
+
+    for (const [key, translations] of Object.entries(TEMPLATES) as Array<
+      [TemplateKey, Record<Language, string>]
+    >) {
+      for (const lang of LANGUAGES) {
+        expect(translations[lang], `${key}.${lang} missing`).toBeTruthy();
+      }
+
+      // hi must contain Devanagari and no unexpected Latin words
+      expect(/[\u0900-\u097F]/.test(translations.hi), `${key}.hi Devanagari`).toBe(
+        true,
+      );
+      const hiStripped = translations.hi.replace(/\{[^}]+\}/g, "");
+      const hiLatin = hiStripped.match(/[A-Za-z]+/g) ?? [];
+      for (const tok of hiLatin) {
+        expect(
+          ALLOWED_LATIN_TOKENS.has(tok),
+          `${key}.hi unexpected Latin token: ${tok}`,
+        ).toBe(true);
+      }
+
+      // ta must contain Tamil script and no unexpected Latin words
+      expect(/[\u0B80-\u0BFF]/.test(translations.ta), `${key}.ta Tamil`).toBe(
+        true,
+      );
+      const taStripped = translations.ta.replace(/\{[^}]+\}/g, "");
+      const taLatin = taStripped.match(/[A-Za-z]+/g) ?? [];
+      for (const tok of taLatin) {
+        expect(
+          ALLOWED_LATIN_TOKENS.has(tok),
+          `${key}.ta unexpected Latin token: ${tok}`,
+        ).toBe(true);
+      }
+    }
+  });
 });
