@@ -8,9 +8,10 @@ Includes an authenticated `/ops` console for live triage, human takeover, PII-ma
 
 ## Live Deployment & Access
 
-- **App URL:** `LIVE_URL` *(placeholder — fill after deploy)*
-- **Ops Console:** `LIVE_URL/ops`
+- **App URL:** https://dellivery-ndr-rescue-one.vercel.app
+- **Ops Console:** https://dellivery-ndr-rescue-one.vercel.app/ops
 - **Ops Login:** username `ops` | password: *see submission form*
+- **Hosting & Cron:** Serverless functions run in Vercel's Singapore region (same region as the Neon database), and `/api/cron/tick` runs every 15 minutes via `cron-job.org`.
 
 ---
 
