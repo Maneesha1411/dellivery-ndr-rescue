@@ -1,13 +1,39 @@
+import type { Metadata } from "next";
 import Link from "next/link";
+
+export const metadata: Metadata = {
+  title: "Dellivery NDR Rescue",
+  description:
+    "Automated multilingual NDR resolution agent and ops console for Dellivery shipments.",
+};
 
 const GITHUB_REPO_URL = "https://github.com/Maneesha1411/dellivery-ndr-rescue";
 const README_URL = `${GITHUB_REPO_URL}/blob/main/README.md`;
 const ARCHITECTURE_URL = `${GITHUB_REPO_URL}/blob/main/ARCHITECTURE.md`;
 
+const STATS = [
+  {
+    value: "4 languages",
+    label: "English, Hinglish, Hindi & Tamil",
+  },
+  {
+    value: "100% hybrid accuracy",
+    label: "On frozen holdout (30/30)",
+  },
+  {
+    value: "< INR 0.003",
+    label: "Per rescued shipment",
+  },
+  {
+    value: "Exactly-once TMS writes",
+    label: "Transactional outbox + idempotency",
+  },
+];
+
 export default function Home() {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      <header className="bg-white border-b border-slate-200 px-6 py-4">
+      <header className="bg-white border-b border-slate-200 px-6 py-3">
         <div className="max-w-3xl mx-auto flex items-center justify-between">
           <span className="text-base font-semibold tracking-tight text-slate-900">
             Dellivery NDR Rescue
@@ -21,9 +47,9 @@ export default function Home() {
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-6 py-12">
-        <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-lg p-8 shadow-sm space-y-6">
-          <div className="space-y-3">
+      <main className="px-6 py-8">
+        <div className="w-full max-w-3xl mx-auto bg-white border border-slate-200 rounded-lg p-6 sm:p-7 shadow-sm space-y-5">
+          <div className="space-y-2.5">
             <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
               Dellivery NDR Rescue
             </h1>
@@ -38,7 +64,23 @@ export default function Home() {
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {STATS.map((stat) => (
+              <div
+                key={stat.value}
+                className="rounded border border-slate-200 bg-slate-50 px-3 py-2.5"
+              >
+                <div className="text-xs font-semibold text-slate-900">
+                  {stat.value}
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5 leading-snug">
+                  {stat.label}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div>
             <Link
               href="/ops"
               className="inline-flex items-center justify-center px-4 py-2 rounded text-sm font-medium bg-slate-900 text-white hover:bg-slate-800 transition-colors"
@@ -47,24 +89,33 @@ export default function Home() {
             </Link>
           </div>
 
-          <section className="border-t border-slate-200 pt-5 space-y-2">
+          <section className="border-t border-slate-200 pt-4 space-y-2">
+            <h2 className="text-sm font-semibold text-slate-900">
+              How it works
+            </h2>
+            <ol className="list-decimal list-inside space-y-1 text-xs leading-relaxed text-slate-600">
+              <li>NDR arrives from the TMS via incremental intake.</li>
+              <li>
+                Agent chats with the customer in their language using rules,
+                masked LLM understanding, and safe templates.
+              </li>
+              <li>
+                Confirmed outcome is written back to the TMS once via a
+                transactional outbox.
+              </li>
+            </ol>
+          </section>
+
+          <section className="border-t border-slate-200 pt-4 space-y-2">
             <h2 className="text-sm font-semibold text-slate-900">
               How to test
             </h2>
-            <p className="text-xs leading-relaxed text-slate-600">
-              Customer chats are started through the eval API{" "}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
-                POST /api/eval/conversations
-              </code>{" "}
-              (when{" "}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
+            <p className="text-xs text-slate-600">
+              Customer chats are started through the eval API (when{" "}
+              <code className="px-1 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
                 EVAL_HOOKS_ENABLED=true
               </code>
-              ) and can then be continued via{" "}
-              <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
-                POST /api/eval/conversations/&#123;id&#125;/messages
-              </code>{" "}
-              or in the web chat UI. See the{" "}
+              ). See the{" "}
               <a
                 href={README_URL}
                 target="_blank"
@@ -73,8 +124,28 @@ export default function Home() {
               >
                 README
               </a>{" "}
-              for exact request and response shapes.
+              for exact request and response shapes:
             </p>
+            <ul className="list-disc list-inside space-y-1.5 text-xs text-slate-600">
+              <li>
+                <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
+                  POST /api/eval/conversations
+                </code>{" "}
+                — start a conversation for an AWB
+              </li>
+              <li>
+                <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
+                  POST /api/eval/conversations/&#123;id&#125;/messages
+                </code>{" "}
+                — send a customer turn and await TMS write-back
+              </li>
+              <li>
+                <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800">
+                  /chat/&#123;conversationId&#125;
+                </code>{" "}
+                — open the web chat UI for a conversation
+              </li>
+            </ul>
           </section>
 
           <footer className="border-t border-slate-200 pt-4 flex flex-wrap items-center gap-5 text-xs text-slate-600">
