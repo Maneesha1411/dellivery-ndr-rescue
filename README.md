@@ -146,6 +146,16 @@ From [eval-results.md](file:///c:/projects/dellivery-ndr-rescue/docs/eval-result
 
 ---
 
+## Reading the live metrics (sandbox)
+
+- **No inbound customer replies:** In the sandbox, real customers do not reply to automated openings, so contacted conversations follow the designed timeout path (one reminder after 30 minutes, then handoff to ops after 120 minutes) — which is why **Needs attention** grows over time.
+- **All 2,000 NDRs are backlog:** The sandbox NDRs were seeded at once before go-live, so they count under **Backlog at go-live** and the **New NDRs since go-live (`≤ 30 min`)** metric shows `n/a` until new post-go-live NDRs arrive.
+- **Median resolve time:** Reflects manual/eval test chats, including conversations answered hours or days after their initial opening.
+
+In production, these metrics reflect real-time customer replies and incoming NDR events.
+
+---
+
 ## AI Usage Log
 
 See [docs/ai-usage-log.md](file:///c:/projects/dellivery-ndr-rescue/docs/ai-usage-log.md).
