@@ -91,6 +91,26 @@ export async function POST(
     );
   }
 
+  const confirmedOutcome = await prisma.outboxAction.findFirst({
+    where: {
+      awb: conv.awb,
+      status: "DONE",
+      action: { in: ["reattempt", "address", "payment-mode", "rto"] },
+    },
+    orderBy: { createdAt: "asc" },
+    select: { action: true },
+  });
+  if (confirmedOutcome) {
+    const label =
+      confirmedOutcome.action === "payment-mode"
+        ? "prepaid"
+        : confirmedOutcome.action;
+    return NextResponse.json(
+      { error: `Outcome already confirmed: ${label}` },
+      { status: 409 },
+    );
+  }
+
   const payload =
     parsed.data.action === "reattempt"
       ? { date: parsed.data.date, slot: parsed.data.slot }

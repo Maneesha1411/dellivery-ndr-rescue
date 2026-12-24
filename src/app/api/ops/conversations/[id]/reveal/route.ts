@@ -3,10 +3,10 @@ import { prisma } from "@/lib/db/prisma";
 import { getOpsSession } from "@/lib/ops/auth";
 
 export async function POST(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ id: string }> },
 ) {
-  const session = await getOpsSession();
+  const session = await getOpsSession(req);
   if (!session) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { getBrandConfig, validateBrandConfigs } from "@/config/brands";
 import { handleTurn } from "@/lib/agent/handle-turn";
@@ -7,6 +9,7 @@ import {
   createOpsSessionToken,
   hashLoginIp,
   recordLoginFailure,
+  recordPostgresLoginFailure,
   verifyOpsCredentials,
   verifyOpsSessionToken,
 } from "@/lib/ops/auth";
@@ -14,11 +17,13 @@ import { formatReasonCode, getStatusChipClass } from "@/lib/ops/format";
 import {
   buildNeedsAttentionWhere,
   getNeedsYouReasons,
+  getOpsConversationDetail,
   getOpsListData,
   getOpsMetricsSql,
   istDateRangeToUtc,
   maskPhoneLast4,
 } from "@/lib/ops/queries";
+import { PostgresTmsRateLimiter } from "@/lib/tms/rate-limiter";
 
 const mockConvRecord = {
   id: "conv_optout_1",
@@ -87,6 +92,12 @@ vi.mock("@/lib/db/prisma", () => ({
     },
     shipment: {
       findMany: vi.fn(async () => []),
+    },
+    outboxAction: {
+      findFirst: vi.fn(async () => null),
+    },
+    timelineEvent: {
+      create: vi.fn(async () => ({})),
     },
     optOut: {
       findUnique: vi.fn(async () => ({ phoneHash: "optout_phone_hash" })),
@@ -510,5 +521,260 @@ describe("ops console auth, masking, opt-out, and takeover", () => {
     expect(getStatusChipClass("HANDED_TO_OPS")).toContain("bg-orange-100");
     expect(getStatusChipClass("OPTED_OUT")).toContain("bg-slate-700");
     expect(getStatusChipClass("CLOSED")).toContain("bg-slate-700");
+  });
+
+  it("rate_limit_buckets.tokens migration type is DOUBLE PRECISION and accepts fractional tokens from login and TMS limiters", async () => {
+    const migrationsDir = path.join(process.cwd(), "prisma", "migrations");
+    const migrationDirs = fs
+      .readdirSync(migrationsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort();
+
+    let effectiveTokensType: string | null = null;
+    for (const dir of migrationDirs) {
+      const sqlPath = path.join(migrationsDir, dir, "migration.sql");
+      if (!fs.existsSync(sqlPath)) continue;
+      const sql = fs.readFileSync(sqlPath, "utf8");
+      const createMatch = sql.match(
+        /CREATE TABLE\s+"rate_limit_buckets"[\s\S]*?"tokens"\s+([A-Z ]+?)\s+NOT NULL/i,
+      );
+      if (createMatch) {
+        effectiveTokensType = createMatch[1].trim().toUpperCase();
+      }
+      const alterMatch = sql.match(
+        /ALTER TABLE\s+"rate_limit_buckets"[\s\S]*?ALTER COLUMN\s+"tokens"\s+TYPE\s+([A-Z ]+?)(?:\s+USING|\s*;)/i,
+      );
+      if (alterMatch) {
+        effectiveTokensType = alterMatch[1].trim().toUpperCase();
+      }
+    }
+
+    expect(effectiveTokensType).toBe("DOUBLE PRECISION");
+
+    const writtenTokens: number[] = [];
+    const now = new Date("2026-12-24T06:00:10.000Z");
+    const lastRefill = new Date("2026-12-24T06:00:00.000Z");
+
+    const makeMockDb = (initialTokens: number) => ({
+      $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+        fn({
+          $executeRaw: vi.fn(
+            async (strings: TemplateStringsArray, ...values: unknown[]) => {
+              const sql = strings.join("?");
+              if (sql.includes("UPDATE rate_limit_buckets")) {
+                const tokenVal = Number(values[0]);
+                if (
+                  effectiveTokensType === "INTEGER" &&
+                  !Number.isInteger(tokenVal)
+                ) {
+                  throw new Error(
+                    `22P02: invalid input syntax for type integer: "${tokenVal}"`,
+                  );
+                }
+                writtenTokens.push(tokenVal);
+              }
+              return 1;
+            },
+          ),
+          $queryRaw: vi.fn(async () => [
+            {
+              tokens: initialTokens,
+              last_refill_at: lastRefill,
+              blocked_until: null,
+              db_now: now,
+            },
+          ]),
+        }),
+      ),
+    });
+
+    // Login limiter: 3.745 + 10s * (5/60) - 1 = 3.5783... (fractional)
+    await recordPostgresLoginFailure(makeMockDb(3.745) as never, "iphash_1");
+    // TMS limiter: 20.5 + 10s * (30/60) - 1 = 24.5 (fractional)
+    const tmsLimiter = new PostgresTmsRateLimiter(makeMockDb(20.5) as never);
+    const acquired = await tmsLimiter.acquire("keyhash_1");
+
+    expect(acquired).toBe(true);
+    expect(writtenTokens.length).toBe(2);
+    expect(Number.isInteger(writtenTokens[0])).toBe(false);
+    expect(writtenTokens[0]).toBeCloseTo(3.5783, 3);
+    expect(Number.isInteger(writtenTokens[1])).toBe(false);
+    expect(writtenTokens[1]).toBeCloseTo(24.5, 3);
+  });
+
+  it("POST /api/ops/login fails open with a warning (no PII) when the rate limiter throws", async () => {
+    process.env.OPS_USERNAME = "ops_admin";
+    process.env.OPS_PASSWORD = "secret-password";
+    process.env.ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
+
+    const { prisma } = await import("@/lib/db/prisma");
+    vi.mocked(prisma.$transaction).mockRejectedValueOnce(
+      new Error("22P02: invalid input syntax for type integer"),
+    );
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const { POST: loginPost } = await import("@/app/api/ops/login/route");
+    const res = await loginPost(
+      new Request("http://localhost/api/ops/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-forwarded-for": "203.0.113.42",
+        },
+        body: JSON.stringify({
+          username: "ops_admin",
+          password: "secret-password",
+        }),
+      }),
+    );
+
+    expect(res.status).toBe(200);
+    expect(warnSpy).toHaveBeenCalledWith(
+      "login_rate_limit_check_failed",
+      expect.objectContaining({
+        error: expect.stringContaining("22P02"),
+      }),
+    );
+    const warnText = JSON.stringify(warnSpy.mock.calls);
+    expect(warnText).not.toContain("203.0.113.42");
+    expect(warnText).not.toContain("secret-password");
+    warnSpy.mockRestore();
+  });
+
+  it("masks PII in detail/list responses and only reveal endpoint returns unmasked PII while logging PII_REVEALED", async () => {
+    const secret = Buffer.alloc(32, 7).toString("base64");
+    process.env.ENCRYPTION_KEY = secret;
+    const token = createOpsSessionToken("ops_lead", secret);
+
+    const { prisma } = await import("@/lib/db/prisma");
+    const now = new Date("2026-12-24T06:00:00.000Z");
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce({
+      id: "conv_pii_1",
+      awb: "DLV_PII_1",
+      state: "OPENED",
+      mode: "AGENT",
+      language: "en",
+      outcome: null,
+      closeReason: null,
+      openedAt: now,
+      reminderSentAt: null,
+      lastCustomerAt: null,
+      resolvedAt: null,
+      shipment: {
+        awb: "DLV_PII_1",
+        brand: "Wakefit",
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        paymentMode: "COD",
+        codAmount: 999,
+        city: "Bengaluru",
+        pincode: "560001",
+        attemptNo: 1,
+        attemptedAt: now,
+        status: "IN_CONVERSATION",
+        phone: "9876501234",
+        phoneHash: "pii_hash_1",
+        addressLine1: "Flat 42, Indiranagar",
+        customerName: "Asha Rao",
+        timelineEvents: [],
+        outboxActions: [],
+      },
+      messages: [],
+    } as never);
+    vi.mocked(prisma.optOut.findUnique).mockResolvedValueOnce(null);
+
+    const detail = await getOpsConversationDetail("conv_pii_1");
+    expect(detail).not.toBeNull();
+    const detailJson = JSON.stringify(detail);
+    expect(detail?.shipment.maskedPhone).toBe("******1234");
+    expect(detail?.shipment.maskedAddress).toBe("[MASKED]");
+    expect(detail?.shipment.maskedCustomerName).toBe("[MASKED]");
+    expect(detailJson).not.toContain("9876501234");
+    expect(detailJson).not.toContain("Flat 42, Indiranagar");
+    expect(detailJson).not.toContain("Asha Rao");
+
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce({
+      id: "conv_pii_1",
+      awb: "DLV_PII_1",
+      shipment: {
+        awb: "DLV_PII_1",
+        phone: "9876501234",
+        addressLine1: "Flat 42, Indiranagar",
+        customerName: "Asha Rao",
+      },
+    } as never);
+
+    const { POST: revealPost } = await import(
+      "@/app/api/ops/conversations/[id]/reveal/route"
+    );
+    const revealRes = await revealPost(
+      new Request("http://localhost/api/ops/conversations/conv_pii_1/reveal", {
+        method: "POST",
+        headers: { Cookie: `${OPS_COOKIE_NAME}=${token}` },
+      }),
+      { params: Promise.resolve({ id: "conv_pii_1" }) },
+    );
+    expect(revealRes.status).toBe(200);
+    expect(await revealRes.json()).toEqual({
+      phone: "9876501234",
+      addressLine1: "Flat 42, Indiranagar",
+      customerName: "Asha Rao",
+    });
+    expect(prisma.timelineEvent.create).toHaveBeenCalledWith({
+      data: {
+        awb: "DLV_PII_1",
+        type: "PII_REVEALED",
+        data: {
+          opsUser: "ops_lead",
+          fields: ["phone", "addressLine1", "customerName"],
+        },
+      },
+    });
+  });
+
+  it("POST /api/ops/conversations/[id]/actions rejects manual actions with 409 when a DONE outbox action already exists", async () => {
+    const secret = Buffer.alloc(32, 7).toString("base64");
+    process.env.ENCRYPTION_KEY = secret;
+    const token = createOpsSessionToken("ops_lead", secret);
+
+    const { prisma } = await import("@/lib/db/prisma");
+    vi.mocked(prisma.conversation.findUnique).mockResolvedValueOnce({
+      id: "conv_done_1",
+      awb: "DLV_DONE_1",
+      state: "DONE",
+      mode: "AGENT",
+      shipment: {
+        awb: "DLV_DONE_1",
+        brand: "Wakefit",
+        city: "Mumbai",
+        status: "RESOLVED",
+        phoneHash: "done_hash_1",
+        tmsKeyRef: null,
+      },
+    } as never);
+    vi.mocked(prisma.optOut.findUnique).mockResolvedValueOnce(null);
+    vi.mocked(prisma.outboxAction.findFirst).mockResolvedValueOnce({
+      action: "reattempt",
+    } as never);
+
+    const { POST: actionPost } = await import(
+      "@/app/api/ops/conversations/[id]/actions/route"
+    );
+    const res = await actionPost(
+      new Request("http://localhost/api/ops/conversations/conv_done_1/actions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `${OPS_COOKIE_NAME}=${token}`,
+        },
+        body: JSON.stringify({ action: "rto", reason: "OPS_MANUAL_RTO" }),
+      }),
+      { params: Promise.resolve({ id: "conv_done_1" }) },
+    );
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      error: "Outcome already confirmed: reattempt",
+    });
   });
 });

@@ -80,6 +80,7 @@ export default function OpsDetailClient({
   const router = useRouter();
   const [detail, setDetail] = useState<DetailData>(initialDetail);
   const [revealedPii, setRevealedPii] = useState<{
+    conversationId: string;
     phone: string;
     addressLine1: string;
     customerName: string;
@@ -92,6 +93,22 @@ export default function OpsDetailClient({
   const [rtoReason, setRtoReason] = useState("OPS_MANUAL_RTO");
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const confirmedOutbox = detail.outboxActions.find(
+    (o) =>
+      o.status === "DONE" &&
+      ["reattempt", "address", "payment-mode", "rto"].includes(o.action),
+  );
+  const confirmedOutcomeLabel = confirmedOutbox
+    ? confirmedOutbox.action === "payment-mode"
+      ? "prepaid"
+      : confirmedOutbox.action
+    : null;
+  const manualDisabled =
+    detail.optedOut || busy || Boolean(confirmedOutcomeLabel);
+
+  const activeRevealedPii =
+    revealedPii?.conversationId === detail.id ? revealedPii : null;
 
   const reloadDetail = useCallback(async () => {
     const res = await fetch(`/api/ops/conversations/${detail.id}`, {
@@ -176,7 +193,10 @@ export default function OpsDetailClient({
           addressLine1: string;
           customerName: string;
         };
-        setRevealedPii(pii);
+        setRevealedPii({
+          conversationId: detail.id,
+          ...pii,
+        });
         await reloadDetail();
       }
     } finally {
@@ -395,20 +415,22 @@ export default function OpsDetailClient({
               </div>
               <div>
                 <span className="text-slate-500">Customer:</span>{" "}
-                {revealedPii
-                  ? revealedPii.customerName
+                {activeRevealedPii
+                  ? activeRevealedPii.customerName
                   : detail.shipment.maskedCustomerName}
               </div>
               <div>
                 <span className="text-slate-500">Phone:</span>{" "}
                 <span className="font-mono">
-                  {revealedPii ? revealedPii.phone : detail.shipment.maskedPhone}
+                  {activeRevealedPii
+                    ? activeRevealedPii.phone
+                    : detail.shipment.maskedPhone}
                 </span>
               </div>
               <div className="col-span-2">
                 <span className="text-slate-500">Address:</span>{" "}
-                {revealedPii
-                  ? revealedPii.addressLine1
+                {activeRevealedPii
+                  ? activeRevealedPii.addressLine1
                   : detail.shipment.maskedAddress}
               </div>
               <div className="col-span-2">
@@ -430,16 +452,22 @@ export default function OpsDetailClient({
               </p>
             )}
 
+            {confirmedOutcomeLabel && (
+              <p className="text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1.5">
+                Outcome already confirmed: {confirmedOutcomeLabel}
+              </p>
+            )}
+
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="date"
-                disabled={detail.optedOut || busy}
+                disabled={manualDisabled}
                 value={reattemptDate}
                 onChange={(e) => setReattemptDate(e.target.value)}
                 className="border border-slate-300 rounded px-2 py-1 text-xs disabled:bg-slate-100"
               />
               <select
-                disabled={detail.optedOut || busy}
+                disabled={manualDisabled}
                 value={reattemptSlot}
                 onChange={(e) =>
                   setReattemptSlot(
@@ -455,8 +483,7 @@ export default function OpsDetailClient({
               <button
                 type="button"
                 disabled={
-                  detail.optedOut ||
-                  busy ||
+                  manualDisabled ||
                   !detail.allowedOutcomes.includes("reattempt")
                 }
                 onClick={() =>
@@ -476,9 +503,7 @@ export default function OpsDetailClient({
               <input
                 type="text"
                 disabled={
-                  detail.optedOut ||
-                  busy ||
-                  !detail.allowedOutcomes.includes("rto")
+                  manualDisabled || !detail.allowedOutcomes.includes("rto")
                 }
                 value={rtoReason}
                 onChange={(e) => setRtoReason(e.target.value)}
@@ -488,9 +513,7 @@ export default function OpsDetailClient({
               <button
                 type="button"
                 disabled={
-                  detail.optedOut ||
-                  busy ||
-                  !detail.allowedOutcomes.includes("rto")
+                  manualDisabled || !detail.allowedOutcomes.includes("rto")
                 }
                 onClick={() =>
                   handleManualAction({ action: "rto", reason: rtoReason })
