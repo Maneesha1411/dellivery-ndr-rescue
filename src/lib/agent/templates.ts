@@ -51,6 +51,7 @@ export type TemplateKey =
   | "booking_status_rto"
   | "outcome_not_available"
   | "not_ordered_check"
+  | "too_late"
   | "unclear";
 
 export type TemplateVars = Partial<{
@@ -366,6 +367,13 @@ export const TEMPLATES: Record<TemplateKey, Record<Language, string>> = {
       "Maaf kijiye, hum samajh nahi paaye. Kripya batayein ki aapko re-attempt (din aur subah/dopahar/shaam), address update, online payment, ya return chahiye?",
     hi: "क्षमा करें, हम समझ नहीं पाए। कृपया बताएं कि आपको दोबारा डिलीवरी (दिन और सुबह/दोपहर/शाम), पता अपडेट, ऑनलाइन भुगतान, या वापसी चाहिए?",
     ta: "மன்னிக்கவும், எனக்குப் புரியவில்லை. மறு முயற்சி (நாள் மற்றும் காலை/மதியம்/மாலை), முகவரி மாற்றம், ஆன்லைன் கட்டணம், அல்லது திருப்பி அனுப்புதல் எது வேண்டும் எனத் தெரிவிக்கவும்.",
+  },
+  too_late: {
+    en: "Thank you for replying. This {brand} order can no longer be changed here. For any help, please contact {opsContact}.",
+    hinglish:
+      "Reply karne ke liye dhanyavaad. Ab is {brand} order mein yahan se badlaav nahi ho sakta. Sahayata ke liye kripya {opsContact} par sampark karein.",
+    hi: "उत्तर देने के लिए धन्यवाद। अब इस {brand} ऑर्डर में यहाँ से बदलाव नहीं किया जा सकता। सहायता के लिए कृपया {opsContact} पर संपर्क करें।",
+    ta: "பதிலளித்ததற்கு நன்றி. இந்த {brand} ஆர்டரை இனி இங்கிருந்து மாற்ற முடியாது. உதவிக்கு தயவுசெய்து {opsContact} வழியாக தொடர்பு கொள்ளவும்.",
   },
 };
 

@@ -48,7 +48,9 @@ interface RecordedWrite {
 
 interface ScenarioTurn {
   customer: string;
+  setTmsStatus?: string;
   expectState: PolicyState;
+  expectCloseReason?: string;
   expectTemplate?: TemplateKey | null; // null = expect no reply
   expectLang?: Language;
   expectTmsWrite?: {
@@ -131,11 +133,14 @@ async function runScenario(scenario: Scenario) {
     city: scenario.ndr.city,
   });
   let state: PolicyState = "OPENED";
+  let closeReason: string | null = null;
+  let tmsStatusOverride: string | null = null;
   let slots: PolicySlots = {};
   let customerTurnCount = 0;
 
   const writes: RecordedWrite[] = [];
   const outbox: OutboxActionRecord[] = [];
+  const timelineEvents: Array<{ type: string; data: Record<string, unknown> }> = [];
   const lockedIds = new Set<string>();
   const transcript: string[] = [];
 
@@ -175,7 +180,7 @@ async function runScenario(scenario: Scenario) {
       const lastOutbox = outbox[outbox.length - 1];
       return {
         awb,
-        status: lastReattempt ? "REATTEMPT_SCHEDULED" : "NDR",
+        status: tmsStatusOverride ?? (lastReattempt ? "REATTEMPT_SCHEDULED" : "NDR"),
         payment_mode: scenario.ndr.paymentMode,
         address: { line1: "Line 1", city: scenario.ndr.city, pincode: "400013" },
         next_attempt: lastReattempt
@@ -274,9 +279,18 @@ async function runScenario(scenario: Scenario) {
           async update({ data }) {
             state = data.state as PolicyState;
             slots = data.slots as PolicySlots;
+            if (data.closeReason !== undefined) {
+              closeReason = data.closeReason;
+            }
           },
         },
-        timelineEvent: { async createMany() {} },
+        timelineEvent: {
+          async createMany({ data }) {
+            timelineEvents.push(
+              ...data.map((e) => ({ type: e.type, data: e.data })),
+            );
+          },
+        },
         outboxAction: {
           async create({ data }) {
             const rec: OutboxActionRecord = {
@@ -355,6 +369,9 @@ async function runScenario(scenario: Scenario) {
 
   for (let i = 0; i < scenario.turns.length; i++) {
     const turn = scenario.turns[i];
+    if (turn.setTmsStatus !== undefined) {
+      tmsStatusOverride = turn.setTmsStatus;
+    }
     const writesBefore = writes.length;
     const isFirst = customerTurnCount === 0;
     customerTurnCount += 1;
@@ -395,6 +412,11 @@ async function runScenario(scenario: Scenario) {
 
     try {
       expect(state, `Turn ${i + 1} state`).toBe(turn.expectState);
+      if (turn.expectCloseReason !== undefined) {
+        expect(closeReason, `Turn ${i + 1} closeReason`).toBe(
+          turn.expectCloseReason,
+        );
+      }
 
       if (turn.expectLang) {
         expect(lang, `Turn ${i + 1} lang`).toBe(turn.expectLang);
@@ -454,6 +476,7 @@ async function runScenario(scenario: Scenario) {
     slots,
     writes,
     outbox,
+    timelineEvents,
     transcript,
     setTmsMode: (m: "ok" | "unavailable" | "lost_response") => {
       tmsMode = m;
@@ -1855,5 +1878,109 @@ describe("automated end-to-end conversation scenarios", () => {
 
     await sendPendingOpenings({ db, limit: 20 });
     expect(capturedOrderBy).toEqual({ shipment: { attemptedAt: "desc" } });
+  });
+
+  it("35. Late reply after TMS status changed to RTO closes with NO_LONGER_ACTIONABLE and replies too_late without writing", async () => {
+    const supportContact = getBrandConfig("Wakefit").supportContact;
+    const res = await runScenario({
+      name: "Late reply when TMS status is RTO",
+      ndr: {
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "Wakefit",
+        paymentMode: "COD",
+        city: "Delhi",
+      },
+      turns: [
+        {
+          customer: "parso subah",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_reattempt",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "haan",
+          setTmsStatus: "RTO",
+          expectState: "CLOSED",
+          expectCloseReason: "NO_LONGER_ACTIONABLE",
+          expectTemplate: "too_late",
+          expectLang: "hinglish",
+          expectTmsWrite: null,
+        },
+      ],
+    });
+    expect(res.transcript.some((l) => l.includes(supportContact))).toBe(true);
+    expect(res.writes).toEqual([]);
+  });
+
+  it("36. Late reply after TMS status changed to DELIVERED closes with NO_LONGER_ACTIONABLE and replies too_late without writing", async () => {
+    const supportContact = getBrandConfig("Mamaearth").supportContact;
+    const res = await runScenario({
+      name: "Late reply when TMS status is DELIVERED",
+      ndr: {
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "Mamaearth",
+        paymentMode: "COD",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer: "tomorrow morning",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_reattempt",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "yes",
+          setTmsStatus: "DELIVERED",
+          expectState: "CLOSED",
+          expectCloseReason: "NO_LONGER_ACTIONABLE",
+          expectTemplate: "too_late",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+      ],
+    });
+    expect(res.transcript.some((l) => l.includes(supportContact))).toBe(true);
+    expect(res.writes).toEqual([]);
+  });
+
+  it("37. Reply when TMS status is REATTEMPT_SCHEDULED hands to ops with SHIPMENT_STATUS_CHANGED and no write", async () => {
+    const res = await runScenario({
+      name: "Late reply when TMS status is REATTEMPT_SCHEDULED",
+      ndr: {
+        reasonCode: "CUSTOMER_NOT_REACHABLE",
+        brand: "Wakefit",
+        paymentMode: "COD",
+        city: "Mumbai",
+      },
+      turns: [
+        {
+          customer: "tomorrow morning",
+          expectState: "CONFIRMING",
+          expectTemplate: "confirm_reattempt",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+        {
+          customer: "yes",
+          setTmsStatus: "REATTEMPT_SCHEDULED",
+          expectState: "HANDED_TO_OPS",
+          expectTemplate: "handoff_to_ops",
+          expectLang: "en",
+          expectTmsWrite: null,
+        },
+      ],
+    });
+    expect(res.writes).toEqual([]);
+    expect(res.timelineEvents).toContainEqual({
+      type: "HANDED_TO_OPS",
+      data: {
+        reason: "SHIPMENT_STATUS_CHANGED",
+        source: "tms",
+        shipmentStatus: "REATTEMPT_SCHEDULED",
+      },
+    });
   });
 });

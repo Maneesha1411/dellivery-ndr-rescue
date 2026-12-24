@@ -13,6 +13,7 @@ import {
 } from "@/lib/outbox/outbox";
 import { createTmsClient } from "@/lib/tms/client";
 import { PostgresTmsRateLimiter } from "@/lib/tms/rate-limiter";
+import { isNonActionableShipmentStatus } from "./handle-turn";
 import {
   openingLanguage,
   resolveReplyLanguage,
@@ -269,10 +270,23 @@ export async function processCustomerMessage(params: {
 
   if (
     initialConv.state === "OPTED_OUT" ||
+    initialConv.state === "CLOSED" ||
     initialConv.shipment.status === "OPTED_OUT" ||
     initialConv.mode === "HUMAN"
   ) {
     return { state: initialConv.state, messages: [] };
+  }
+
+  if (isNonActionableShipmentStatus(initialConv.shipment.status)) {
+    return closeConversationTooLate({
+      prisma,
+      conversationId,
+      text,
+      now,
+      opsContact,
+      source: "local",
+      shipmentStatus: initialConv.shipment.status,
+    });
   }
 
   const initialSlots = (initialConv.slots ?? {}) as PolicySlots;
@@ -320,6 +334,59 @@ export async function processCustomerMessage(params: {
     }
   }
 
+  // Preview step() outside the DB transaction so any TMS status lookup stays outside the transaction
+  const preview = step(
+    {
+      state: initialConv.state as PolicyState,
+      language: (initialConv.language as Language | null) ?? "en",
+      mode: initialConv.mode,
+      slots: initialSlots,
+    },
+    {
+      awb: initialConv.shipment.awb,
+      brand: initialConv.shipment.brand,
+      reasonCode: initialConv.shipment.reasonCode,
+      status: initialConv.shipment.status,
+      city: initialConv.shipment.city,
+    },
+    intent,
+    now,
+    { pincodeUsable, opsContact, rawText: text },
+  );
+
+  if (preview.outboxActions.some((a) => a.action !== "opt-out")) {
+    let tmsStatus: string | undefined;
+    try {
+      const tmsShipment = await tmsClient.getShipment(initialConv.shipment.awb);
+      tmsStatus = tmsShipment?.status;
+    } catch {
+      // Transient TMS failure: proceed to enqueue PENDING outbox action
+    }
+    if (tmsStatus && tmsStatus !== "NDR") {
+      if (isNonActionableShipmentStatus(tmsStatus)) {
+        return closeConversationTooLate({
+          prisma,
+          conversationId,
+          text,
+          now,
+          opsContact,
+          source: "tms",
+          shipmentStatus: tmsStatus,
+          pincodeCheckedEvent,
+        });
+      }
+      return handoffStatusChanged({
+        prisma,
+        conversationId,
+        text,
+        now,
+        opsContact,
+        shipmentStatus: tmsStatus,
+        pincodeCheckedEvent,
+      });
+    }
+  }
+
   // 2. Short transaction: advisory lock -> re-read state -> pure step() -> persist & enqueue outbox
   const txOutcome = await prisma.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
@@ -336,10 +403,59 @@ export async function processCustomerMessage(params: {
     const shipment = conv.shipment;
     if (
       conv.state === "OPTED_OUT" ||
+      conv.state === "CLOSED" ||
       shipment.status === "OPTED_OUT" ||
       conv.mode === "HUMAN"
     ) {
       return { kind: "early_exit" as const, state: conv.state };
+    }
+
+    if (isNonActionableShipmentStatus(shipment.status)) {
+      const priorCustomerMessages = await tx.message.count({
+        where: { conversationId: conv.id, direction: "IN" },
+      });
+      const nextLang = resolveReplyLanguage(
+        (conv.language as Language | null) ?? "en",
+        text,
+        priorCustomerMessages === 0,
+      );
+      const replyText = renderTemplate("too_late", nextLang, {
+        brand: shipment.brand,
+        opsContact,
+      });
+      await tx.message.create({
+        data: {
+          conversationId: conv.id,
+          direction: "IN",
+          author: "CUSTOMER",
+          text,
+        },
+      });
+      await tx.conversation.update({
+        where: { id: conv.id },
+        data: {
+          state: "CLOSED",
+          closeReason: "NO_LONGER_ACTIONABLE",
+          language: nextLang,
+          lastCustomerAt: now,
+        },
+      });
+      await tx.timelineEvent.create({
+        data: {
+          awb: shipment.awb,
+          type: "NO_LONGER_ACTIONABLE",
+          data: { source: "local", shipmentStatus: shipment.status } as never,
+        },
+      });
+      await tx.message.create({
+        data: {
+          conversationId: conv.id,
+          direction: "OUT",
+          author: "AGENT",
+          text: replyText,
+        },
+      });
+      return { kind: "too_late" as const, replyText };
     }
 
     const priorCustomerMessages = await tx.message.count({
@@ -484,6 +600,9 @@ export async function processCustomerMessage(params: {
   if (txOutcome.kind === "early_exit") {
     return { state: txOutcome.state, messages: [] };
   }
+  if (txOutcome.kind === "too_late") {
+    return { state: "CLOSED", messages: [{ text: txOutcome.replyText }] };
+  }
 
   const { result, enqueued, shipment, language, convId } = txOutcome;
 
@@ -599,4 +718,229 @@ export async function processCustomerMessage(params: {
     state: finalState,
     messages: [{ text: finalReply }],
   };
+}
+
+async function closeConversationTooLate(params: {
+  prisma: PrismaClient;
+  conversationId: string;
+  text: string;
+  now: Date;
+  opsContact: string;
+  source: "local" | "tms";
+  shipmentStatus: string;
+  pincodeCheckedEvent?: { type: "PINCODE_CHECKED"; data: Record<string, unknown> };
+}): Promise<{
+  notFound?: boolean;
+  state?: string;
+  messages: Array<{ text: string }>;
+}> {
+  const {
+    prisma,
+    conversationId,
+    text,
+    now,
+    opsContact,
+    source,
+    shipmentStatus,
+    pincodeCheckedEvent,
+  } = params;
+
+  const outcome = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+
+    const conv = await tx.conversation.findUnique({
+      where: { id: conversationId },
+      include: { shipment: true },
+    });
+
+    if (!conv) {
+      return { kind: "not_found" as const };
+    }
+    if (
+      conv.state === "OPTED_OUT" ||
+      conv.state === "CLOSED" ||
+      conv.shipment.status === "OPTED_OUT" ||
+      conv.mode === "HUMAN"
+    ) {
+      return { kind: "early_exit" as const, state: conv.state };
+    }
+
+    const priorCustomerMessages = await tx.message.count({
+      where: { conversationId: conv.id, direction: "IN" },
+    });
+    const nextLang = resolveReplyLanguage(
+      (conv.language as Language | null) ?? "en",
+      text,
+      priorCustomerMessages === 0,
+    );
+    const replyText = renderTemplate("too_late", nextLang, {
+      brand: conv.shipment.brand,
+      opsContact,
+    });
+
+    await tx.message.create({
+      data: {
+        conversationId: conv.id,
+        direction: "IN",
+        author: "CUSTOMER",
+        text,
+      },
+    });
+    await tx.conversation.update({
+      where: { id: conv.id },
+      data: {
+        state: "CLOSED",
+        closeReason: "NO_LONGER_ACTIONABLE",
+        language: nextLang,
+        lastCustomerAt: now,
+      },
+    });
+    const events = [
+      ...(pincodeCheckedEvent ? [pincodeCheckedEvent] : []),
+      {
+        type: "NO_LONGER_ACTIONABLE",
+        data: { source, shipmentStatus },
+      },
+    ];
+    await tx.timelineEvent.createMany({
+      data: events.map((e) => ({
+        awb: conv.shipment.awb,
+        type: e.type,
+        data: e.data as never,
+      })),
+    });
+    await tx.message.create({
+      data: {
+        conversationId: conv.id,
+        direction: "OUT",
+        author: "AGENT",
+        text: replyText,
+      },
+    });
+
+    return { kind: "closed" as const, replyText };
+  });
+
+  if (outcome.kind === "not_found") {
+    return { notFound: true, messages: [] };
+  }
+  if (outcome.kind === "early_exit") {
+    return { state: outcome.state, messages: [] };
+  }
+  return { state: "CLOSED", messages: [{ text: outcome.replyText }] };
+}
+
+async function handoffStatusChanged(params: {
+  prisma: PrismaClient;
+  conversationId: string;
+  text: string;
+  now: Date;
+  opsContact: string;
+  shipmentStatus: string;
+  pincodeCheckedEvent?: { type: "PINCODE_CHECKED"; data: Record<string, unknown> };
+}): Promise<{
+  notFound?: boolean;
+  state?: string;
+  messages: Array<{ text: string }>;
+}> {
+  const {
+    prisma,
+    conversationId,
+    text,
+    now,
+    opsContact,
+    shipmentStatus,
+    pincodeCheckedEvent,
+  } = params;
+
+  const outcome = await prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+
+    const conv = await tx.conversation.findUnique({
+      where: { id: conversationId },
+      include: { shipment: true },
+    });
+
+    if (!conv) {
+      return { kind: "not_found" as const };
+    }
+    if (
+      conv.state === "OPTED_OUT" ||
+      conv.state === "CLOSED" ||
+      conv.shipment.status === "OPTED_OUT" ||
+      conv.mode === "HUMAN"
+    ) {
+      return { kind: "early_exit" as const, state: conv.state };
+    }
+
+    const priorCustomerMessages = await tx.message.count({
+      where: { conversationId: conv.id, direction: "IN" },
+    });
+    const nextLang = resolveReplyLanguage(
+      (conv.language as Language | null) ?? "en",
+      text,
+      priorCustomerMessages === 0,
+    );
+    const replyText = renderTemplate("handoff_to_ops", nextLang, {
+      brand: conv.shipment.brand,
+      opsContact,
+    });
+
+    await tx.message.create({
+      data: {
+        conversationId: conv.id,
+        direction: "IN",
+        author: "CUSTOMER",
+        text,
+      },
+    });
+    await tx.conversation.update({
+      where: { id: conv.id },
+      data: {
+        state: "HANDED_TO_OPS",
+        language: nextLang,
+        lastCustomerAt: now,
+      },
+    });
+    await tx.shipment.update({
+      where: { awb: conv.shipment.awb },
+      data: { status: "HANDED_TO_OPS" },
+    });
+    const events = [
+      ...(pincodeCheckedEvent ? [pincodeCheckedEvent] : []),
+      {
+        type: "HANDED_TO_OPS",
+        data: {
+          reason: "SHIPMENT_STATUS_CHANGED",
+          source: "tms",
+          shipmentStatus,
+        },
+      },
+    ];
+    await tx.timelineEvent.createMany({
+      data: events.map((e) => ({
+        awb: conv.shipment.awb,
+        type: e.type,
+        data: e.data as never,
+      })),
+    });
+    await tx.message.create({
+      data: {
+        conversationId: conv.id,
+        direction: "OUT",
+        author: "AGENT",
+        text: replyText,
+      },
+    });
+
+    return { kind: "handed_to_ops" as const, replyText };
+  });
+
+  if (outcome.kind === "not_found") {
+    return { notFound: true, messages: [] };
+  }
+  if (outcome.kind === "early_exit") {
+    return { state: outcome.state, messages: [] };
+  }
+  return { state: "HANDED_TO_OPS", messages: [{ text: outcome.replyText }] };
 }
