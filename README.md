@@ -10,7 +10,7 @@ Includes an authenticated `/ops` console for live triage, human takeover, PII-ma
 
 - **App URL:** https://dellivery-ndr-rescue-one.vercel.app
 - **Ops Console:** https://dellivery-ndr-rescue-one.vercel.app/ops
-- **Hosting & Cron:** Serverless functions run in Vercel's Singapore region (same region as the Neon database), and `/api/cron/tick` runs every 15 minutes via `cron-job.org`.
+- **Hosting & Cron:** Serverless functions run in Vercel's Singapore region (same region as the Neon database), and `/api/cron/tick` runs every 15 minutes via `cron-job.org` (returns `202 {"accepted":true}` immediately and runs `runCronTick` in Next.js `after()` with `maxDuration = 60`, using an 8 s timeout and at most 1 retry for background TMS calls).
 
 ### Test logins
 

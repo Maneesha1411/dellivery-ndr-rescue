@@ -3,7 +3,7 @@ import { runCronTick } from "@/lib/cron-tick";
 import type { IntakeDb } from "@/lib/intake";
 import type { LifecycleConversationRow, LifecycleDb } from "@/lib/lifecycle";
 import type { OutboxRunnerDb } from "@/lib/outbox/outbox";
-import { TmsClient, TmsNoCapacityError } from "@/lib/tms/client";
+import { TmsClient, TmsNoCapacityError, TmsUnavailableError } from "@/lib/tms/client";
 import { InMemoryTmsRateLimiter } from "@/lib/tms/rate-limiter";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -172,5 +172,77 @@ describe("rate-limiter priority lanes and 60s tick budget", () => {
     expect(intakeClient.listNdrPage).toHaveBeenCalledTimes(2);
     expect(summary.stoppedReason).toBe("time");
     expect(summary.durationMs).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it("background TmsClient defaults to 8s timeout and at most 1 retry (2 attempts)", async () => {
+    const fetchMock = vi.fn<typeof fetch>(async () =>
+      jsonResponse({ error: { code: "UPSTREAM", message: "503" } }, 503),
+    );
+    const client = new TmsClient({
+      baseUrl: "https://tms.example",
+      apiKey: "test-key",
+      priority: "background",
+      fetchFn: fetchMock,
+      sleep: async () => {},
+      random: () => 0,
+    });
+
+    await expect(client.getShipment("DLV1")).rejects.toBeInstanceOf(
+      TmsUnavailableError,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST /api/cron/tick returns 202 immediately and schedules runCronTick via after()", async () => {
+    vi.resetModules();
+    const afterCallbacks: Array<() => Promise<void> | void> = [];
+    vi.doMock("next/server", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("next/server")>();
+      return {
+        ...actual,
+        after: (fn: () => Promise<void> | void) => {
+          afterCallbacks.push(fn);
+        },
+      };
+    });
+    vi.doMock("@/lib/db/prisma", () => ({
+      prisma: {},
+    }));
+    const runCronTickSpy = vi.fn(async () => ({ ok: true }));
+    vi.doMock("@/lib/cron-tick", () => ({
+      runCronTick: runCronTickSpy,
+    }));
+
+    process.env.CRON_SECRET = "cron-secret-test";
+    process.env.TMS_API_KEY = "tms-key-test";
+
+    const { POST, maxDuration } = await import("@/app/api/cron/tick/route");
+    expect(maxDuration).toBe(60);
+
+    const unauth = await POST(
+      new Request("http://localhost/api/cron/tick", {
+        method: "POST",
+        headers: { "x-cron-secret": "wrong" },
+      }),
+    );
+    expect(unauth.status).toBe(401);
+
+    const res = await POST(
+      new Request("http://localhost/api/cron/tick", {
+        method: "POST",
+        headers: { "x-cron-secret": "cron-secret-test" },
+      }),
+    );
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ accepted: true });
+    expect(afterCallbacks.length).toBe(1);
+    expect(runCronTickSpy).not.toHaveBeenCalled();
+
+    await afterCallbacks[0]();
+    expect(runCronTickSpy).toHaveBeenCalledTimes(1);
+
+    vi.doUnmock("next/server");
+    vi.doUnmock("@/lib/db/prisma");
+    vi.doUnmock("@/lib/cron-tick");
   });
 });

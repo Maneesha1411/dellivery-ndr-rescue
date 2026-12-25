@@ -163,8 +163,12 @@ export class TmsClient {
     this.rateLimiter = options.rateLimiter ?? new InMemoryTmsRateLimiter();
     this.priority = options.priority ?? "interactive";
     this.fetchFn = options.fetchFn ?? fetch;
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.maxAttempts = options.maxAttempts ?? MAX_ATTEMPTS;
+    this.timeoutMs =
+      options.timeoutMs ??
+      (this.priority === "background" ? 8_000 : DEFAULT_TIMEOUT_MS);
+    this.maxAttempts =
+      options.maxAttempts ??
+      (this.priority === "background" ? 2 : MAX_ATTEMPTS);
     this.sleep =
       options.sleep ??
       ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
