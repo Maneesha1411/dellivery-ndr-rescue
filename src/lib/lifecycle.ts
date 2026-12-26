@@ -399,8 +399,32 @@ export async function runRemindersAndHandoffs(options: {
     },
   });
 
+  const reminderHashes = Array.from(
+    new Set(reminderCandidates.map((c) => c.shipment.phoneHash)),
+  );
+  const reminderOptOuts =
+    reminderHashes.length > 0
+      ? await db.optOut.findMany({
+          where: { phoneHash: { in: reminderHashes } },
+          select: { phoneHash: true },
+        })
+      : [];
+  const reminderOptOutSet = new Set(reminderOptOuts.map((o) => o.phoneHash));
+
   let remindersSent = 0;
   for (const conv of reminderCandidates) {
+    if (reminderOptOutSet.has(conv.shipment.phoneHash)) {
+      await db.conversation.updateMany({
+        where: { id: conv.id, state: { not: "OPTED_OUT" } },
+        data: { state: "OPTED_OUT" },
+      });
+      await db.shipment.update({
+        where: { awb: conv.awb },
+        data: { status: "OPTED_OUT" },
+      });
+      continue;
+    }
+
     const brandConfig = getBrandConfig(conv.shipment.brand);
     const effReminderMin = brandConfig.reminderAfterMin ?? reminderAfterMin;
     const effReminderCutoffMs = currentNow.getTime() - effReminderMin * 60_000;
@@ -466,8 +490,32 @@ export async function runRemindersAndHandoffs(options: {
     },
   });
 
+  const handoffHashes = Array.from(
+    new Set(handoffCandidates.map((c) => c.shipment.phoneHash)),
+  );
+  const handoffOptOuts =
+    handoffHashes.length > 0
+      ? await db.optOut.findMany({
+          where: { phoneHash: { in: handoffHashes } },
+          select: { phoneHash: true },
+        })
+      : [];
+  const handoffOptOutSet = new Set(handoffOptOuts.map((o) => o.phoneHash));
+
   let handedOff = 0;
   for (const conv of handoffCandidates) {
+    if (handoffOptOutSet.has(conv.shipment.phoneHash)) {
+      await db.conversation.updateMany({
+        where: { id: conv.id, state: { not: "OPTED_OUT" } },
+        data: { state: "OPTED_OUT" },
+      });
+      await db.shipment.update({
+        where: { awb: conv.awb },
+        data: { status: "OPTED_OUT" },
+      });
+      continue;
+    }
+
     const brandConfig = getBrandConfig(conv.shipment.brand);
     const effHandoffMin = brandConfig.handoffAfterMin ?? handoffAfterMin;
     const effHandoffCutoffMs = currentNow.getTime() - effHandoffMin * 60_000;

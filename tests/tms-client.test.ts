@@ -322,4 +322,108 @@ describe("TmsClient", () => {
     await assertion;
     expect(fetchMock).toHaveBeenCalledTimes(5);
   });
+
+  it("accepts idempotent replay for setPaymentModePrepaid with PREPAID_PENDING or COD + payment_link", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          makeWriteResponse({
+            status: "NDR",
+            payment_mode: "PREPAID_PENDING",
+            payment_link: "https://pay.dellivery.example/DLV123",
+          }),
+          200,
+          { "idempotent-replay": "true" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          makeWriteResponse({
+            status: "NDR",
+            payment_mode: "COD",
+            payment_link: "https://pay.dellivery.example/DLV123",
+          }),
+          200,
+          { "idempotent-replay": "true" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          makeWriteResponse({
+            status: "NDR",
+            payment_mode: "COD",
+            payment_link: null,
+          }),
+          200,
+          { "idempotent-replay": "true" },
+        ),
+      );
+
+    const client = new TmsClient({
+      baseUrl: "https://tms.example.com",
+      apiKey: "test-key",
+      fetchFn: fetchMock,
+    });
+
+    const r1 = await client.setPaymentModePrepaid("DLV123", "k1");
+    expect(r1.payment_mode).toBe("PREPAID_PENDING");
+    expect(r1.payment_link).toBe("https://pay.dellivery.example/DLV123");
+
+    const r2 = await client.setPaymentModePrepaid("DLV123", "k2");
+    expect(r2.payment_link).toBe("https://pay.dellivery.example/DLV123");
+
+    await expect(
+      client.setPaymentModePrepaid("DLV123", "k3"),
+    ).rejects.toThrow(TmsValidationError);
+  });
+
+  it("accepts idempotent replays for updateAddress and markRto with real TMS shapes", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          makeWriteResponse({
+            status: "NDR",
+            address: {
+              line1: "Flat 12, MG Road",
+              city: "pune",
+              pincode: "411021",
+            },
+          }),
+          200,
+          { "idempotent-replay": "true" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          makeWriteResponse({
+            status: "RTO_INITIATED",
+          }),
+          200,
+          { "idempotent-replay": "true" },
+        ),
+      );
+
+    const client = new TmsClient({
+      baseUrl: "https://tms.example.com",
+      apiKey: "test-key",
+      fetchFn: fetchMock,
+    });
+
+    const addrRes = await client.updateAddress(
+      "DLV123",
+      {
+        line1: "Flat 12, MG Road",
+        landmark: "SBI ATM",
+        city: "Pune",
+        pincode: "411021",
+      },
+      "addr-key",
+    );
+    expect(addrRes.address.pincode).toBe("411021");
+
+    const rtoRes = await client.markRto("DLV123", "CUSTOMER_REFUSED", "rto-key");
+    expect(rtoRes.status).toBe("RTO_INITIATED");
+  });
 });

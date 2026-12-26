@@ -277,6 +277,24 @@ export async function processCustomerMessage(params: {
     return { state: initialConv.state, messages: [] };
   }
 
+  const initialOptOut = await prisma.optOut.findUnique({
+    where: { phoneHash: initialConv.shipment.phoneHash },
+    select: { phoneHash: true },
+  });
+  if (initialOptOut) {
+    await prisma.$transaction([
+      prisma.conversation.update({
+        where: { id: initialConv.id },
+        data: { state: "OPTED_OUT" },
+      }),
+      prisma.shipment.update({
+        where: { awb: initialConv.shipment.awb },
+        data: { status: "OPTED_OUT" },
+      }),
+    ]);
+    return { state: "OPTED_OUT", messages: [] };
+  }
+
   if (isNonActionableShipmentStatus(initialConv.shipment.status)) {
     return closeConversationTooLate({
       prisma,
@@ -408,6 +426,22 @@ export async function processCustomerMessage(params: {
       conv.mode === "HUMAN"
     ) {
       return { kind: "early_exit" as const, state: conv.state };
+    }
+
+    const txOptOut = await tx.optOut.findUnique({
+      where: { phoneHash: shipment.phoneHash },
+      select: { phoneHash: true },
+    });
+    if (txOptOut) {
+      await tx.conversation.update({
+        where: { id: conv.id },
+        data: { state: "OPTED_OUT" },
+      });
+      await tx.shipment.update({
+        where: { awb: shipment.awb },
+        data: { status: "OPTED_OUT" },
+      });
+      return { kind: "early_exit" as const, state: "OPTED_OUT" };
     }
 
     if (isNonActionableShipmentStatus(shipment.status)) {
@@ -765,6 +799,22 @@ async function closeConversationTooLate(params: {
       return { kind: "early_exit" as const, state: conv.state };
     }
 
+    const txOptOut = await tx.optOut.findUnique({
+      where: { phoneHash: conv.shipment.phoneHash },
+      select: { phoneHash: true },
+    });
+    if (txOptOut) {
+      await tx.conversation.update({
+        where: { id: conv.id },
+        data: { state: "OPTED_OUT" },
+      });
+      await tx.shipment.update({
+        where: { awb: conv.shipment.awb },
+        data: { status: "OPTED_OUT" },
+      });
+      return { kind: "early_exit" as const, state: "OPTED_OUT" };
+    }
+
     const priorCustomerMessages = await tx.message.count({
       where: { conversationId: conv.id, direction: "IN" },
     });
@@ -871,6 +921,22 @@ async function handoffStatusChanged(params: {
       conv.mode === "HUMAN"
     ) {
       return { kind: "early_exit" as const, state: conv.state };
+    }
+
+    const txOptOut = await tx.optOut.findUnique({
+      where: { phoneHash: conv.shipment.phoneHash },
+      select: { phoneHash: true },
+    });
+    if (txOptOut) {
+      await tx.conversation.update({
+        where: { id: conv.id },
+        data: { state: "OPTED_OUT" },
+      });
+      await tx.shipment.update({
+        where: { awb: conv.shipment.awb },
+        data: { status: "OPTED_OUT" },
+      });
+      return { kind: "early_exit" as const, state: "OPTED_OUT" };
     }
 
     const priorCustomerMessages = await tx.message.count({

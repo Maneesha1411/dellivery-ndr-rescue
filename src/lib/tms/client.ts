@@ -389,7 +389,7 @@ export class TmsClient {
       idempotencyKey,
       (res) =>
         res.next_attempt?.date === input.date &&
-        res.next_attempt?.slot === input.slot,
+        res.next_attempt?.slot?.toLowerCase() === input.slot.toLowerCase(),
     );
   }
 
@@ -403,9 +403,10 @@ export class TmsClient {
       address,
       idempotencyKey,
       (res) =>
-        res.address?.pincode === address.pincode &&
-        res.address?.line1 === address.line1 &&
-        res.address?.city.toLowerCase() === address.city.toLowerCase(),
+        res.address?.pincode?.trim() === address.pincode.trim() &&
+        res.address?.line1?.trim() === address.line1.trim() &&
+        res.address?.city?.trim().toLowerCase() ===
+          address.city.trim().toLowerCase(),
     );
   }
 
@@ -417,7 +418,9 @@ export class TmsClient {
       `/v1/shipments/${encodeURIComponent(awb)}/payment-mode`,
       { mode: "prepaid" },
       idempotencyKey,
-      (res) => res.payment_mode.toLowerCase() === "prepaid",
+      (res) =>
+        Boolean(res.payment_link && res.payment_link.trim().length > 0) ||
+        res.payment_mode.toLowerCase().includes("prepaid"),
     );
   }
 

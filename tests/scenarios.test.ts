@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { getBrandConfig } from "@/config/brands";
+import { processCustomerMessage } from "@/lib/agent/conversation-service";
 import { handleTurn, type HandleTurnDb } from "@/lib/agent/handle-turn";
 import {
   openingLanguage,
@@ -34,7 +35,8 @@ import {
   type OutboxRunnerDb,
   type OutboxTmsClient,
 } from "@/lib/outbox/outbox";
-import { TmsUnavailableError } from "@/lib/tms/client";
+import { TmsClient, TmsUnavailableError } from "@/lib/tms/client";
+import { InMemoryTmsRateLimiter } from "@/lib/tms/rate-limiter";
 import type { TmsWriteShipmentResponse } from "@/lib/tms/types";
 
 const TUESDAY_IST = new Date("2026-12-22T06:00:00.000Z"); // Tue 2026-12-22 11:30 IST
@@ -1982,5 +1984,498 @@ describe("automated end-to-end conversation scenarios", () => {
         shipmentStatus: "REATTEMPT_SCHEDULED",
       },
     });
+  });
+
+  it("38. Prepaid write succeeds, response lost, retry gets idempotent replay -> DONE with payment link and no handoff", async () => {
+    const awb = "DLV_PREPAID_REPLAY";
+    const paymentLink = "https://pay.dellivery.example/DLV_PREPAID_REPLAY";
+    let callCount = 0;
+
+    const fetchMock = vi.fn<typeof fetch>(async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes(`/v1/shipments/${awb}/payment-mode`)) {
+        callCount += 1;
+        if (callCount === 1) {
+          // 1st attempt: server applies write, response lost (502)
+          return new Response(
+            JSON.stringify({ error: { code: "BAD_GATEWAY", message: "Lost" } }),
+            { status: 502, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Retry with same Idempotency-Key gets real TMS idempotent replay
+        return new Response(
+          JSON.stringify({
+            awb,
+            status: "NDR",
+            next_attempt: null,
+            address: { line1: "Line 1", city: "Mumbai", pincode: "400013" },
+            payment_mode: "PREPAID_PENDING",
+            payment_link: paymentLink,
+            opted_out: false,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "idempotent-replay": "true",
+            },
+          },
+        );
+      }
+      // GET /v1/shipments/{awb}
+      return new Response(
+        JSON.stringify({
+          awb,
+          status: "NDR",
+          payment_mode: "COD",
+          address: { line1: "Line 1", city: "Mumbai", pincode: "400013" },
+          next_attempt: null,
+          opted_out: false,
+          timeline: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+
+    const tmsClient = new TmsClient({
+      baseUrl: "https://tms.example.test",
+      apiKey: "test-key",
+      rateLimiter: new InMemoryTmsRateLimiter(),
+      fetchFn: fetchMock,
+      sleep: async () => {},
+      random: () => 0,
+    });
+
+    let state: PolicyState = "OPENED";
+    let slots: PolicySlots = {};
+    const outbox: OutboxActionRecord[] = [];
+    const db: HandleTurnDb = {
+      async $transaction(fn) {
+        return fn({
+          conversation: {
+            async update({ data }) {
+              state = data.state as PolicyState;
+              slots = data.slots as PolicySlots;
+            },
+          },
+          timelineEvent: { async createMany() {} },
+          outboxAction: {
+            async create({ data }) {
+              const rec: OutboxActionRecord = {
+                id: `outbox_${outbox.length + 1}`,
+                awb: data.awb,
+                action: data.action,
+                payload: data.payload,
+                idempotencyKey: data.idempotencyKey,
+                status: "PENDING",
+                attempts: 0,
+                lastError: null,
+              };
+              outbox.push(rec);
+              return rec;
+            },
+          },
+        });
+      },
+      outboxAction: {
+        async update({ where, data }) {
+          const rec = outbox.find((o) => o.id === where.id);
+          if (rec) Object.assign(rec, data);
+        },
+      },
+      timelineEvent: { async create() {} },
+      conversation: {
+        async update({ data }) {
+          state = data.state as PolicyState;
+        },
+      },
+    };
+
+    const llmFetch = makeMockLlmFetch();
+
+    const intent1 = await understand("online pay kar dunga", {
+      geminiApiKey: "mock-key",
+      fetchFn: llmFetch,
+      sleep: async () => {},
+      now: TUESDAY_IST,
+    });
+    const res1 = await handleTurn({
+      conversationId: "conv_prepaid_replay",
+      conversation: { state, language: "hinglish", mode: "AGENT", slots },
+      shipment: {
+        awb,
+        brand: "Wakefit",
+        reasonCode: "COD_NOT_READY",
+        status: "IN_CONVERSATION",
+        city: "Mumbai",
+      },
+      intent: intent1,
+      now: TUESDAY_IST,
+      tmsClient,
+      db,
+      rawText: "online pay kar dunga",
+    });
+    expect(res1.newState).toBe("CONFIRMING");
+    state = res1.newState;
+    slots = res1.newSlots;
+
+    const intent2 = await understand("haan", {
+      geminiApiKey: "mock-key",
+      fetchFn: llmFetch,
+      sleep: async () => {},
+      now: TUESDAY_IST,
+    });
+    const res2 = await handleTurn({
+      conversationId: "conv_prepaid_replay",
+      conversation: { state, language: "hinglish", mode: "AGENT", slots },
+      shipment: {
+        awb,
+        brand: "Wakefit",
+        reasonCode: "COD_NOT_READY",
+        status: "IN_CONVERSATION",
+        city: "Mumbai",
+      },
+      intent: intent2,
+      now: TUESDAY_IST,
+      tmsClient,
+      db,
+      rawText: "haan",
+    });
+
+    expect(res2.newState).toBe("DONE");
+    expect(res2.replies[0]).toContain(paymentLink);
+    expect(outbox[0].status).toBe("DONE");
+    expect(callCount).toBe(2);
+  });
+
+  it("39. STOP on shipment A, then customer message on shipment B with same phone -> no reply and B becomes OPTED_OUT", async () => {
+    const sharedHash = "shared_phone_hash_abc";
+    const optOutTable = new Set<string>();
+    const shipments = new Map<
+      string,
+      {
+        awb: string;
+        brand: string;
+        reasonCode: string;
+        status: string;
+        city: string;
+        phone: string;
+        phoneHash: string;
+        addressLine1: string;
+        customerName: string;
+        tmsKeyRef: string | null;
+      }
+    >([
+      [
+        "AWB_A",
+        {
+          awb: "AWB_A",
+          brand: "Wakefit",
+          reasonCode: "CUSTOMER_NOT_REACHABLE",
+          status: "IN_CONVERSATION",
+          city: "Mumbai",
+          phone: "9999988888",
+          phoneHash: sharedHash,
+          addressLine1: "Line 1",
+          customerName: "Cust",
+          tmsKeyRef: null,
+        },
+      ],
+      [
+        "AWB_B",
+        {
+          awb: "AWB_B",
+          brand: "Wakefit",
+          reasonCode: "CUSTOMER_NOT_REACHABLE",
+          status: "IN_CONVERSATION",
+          city: "Mumbai",
+          phone: "9999988888",
+          phoneHash: sharedHash,
+          addressLine1: "Line 1",
+          customerName: "Cust",
+          tmsKeyRef: null,
+        },
+      ],
+    ]);
+
+    const conversations = new Map<
+      string,
+      {
+        id: string;
+        awb: string;
+        state: string;
+        language: string | null;
+        mode: "AGENT" | "HUMAN";
+        slots: Record<string, unknown>;
+      }
+    >([
+      [
+        "conv_A",
+        {
+          id: "conv_A",
+          awb: "AWB_A",
+          state: "OPENED",
+          language: "en",
+          mode: "AGENT",
+          slots: {},
+        },
+      ],
+      [
+        "conv_B",
+        {
+          id: "conv_B",
+          awb: "AWB_B",
+          state: "OPENED",
+          language: "en",
+          mode: "AGENT",
+          slots: {},
+        },
+      ],
+    ]);
+
+    const messages: Array<{
+      conversationId: string;
+      direction: string;
+      text: string;
+    }> = [];
+
+    process.env.TMS_API_KEY = "test-tms-key";
+
+    const fakePrisma = {
+      $executeRaw: vi.fn(async () => 1),
+      $queryRaw: vi.fn(async () => [
+        {
+          tokens: 30,
+          last_refill_at: TUESDAY_IST,
+          blocked_until: null,
+          db_now: TUESDAY_IST,
+        },
+      ]),
+      $transaction: vi.fn(
+        async (
+          arg: ((tx: unknown) => Promise<unknown>) | Array<Promise<unknown>>,
+        ) => {
+          if (Array.isArray(arg)) {
+            return Promise.all(arg);
+          }
+          return arg(fakePrisma);
+        },
+      ),
+      conversation: {
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => {
+          const c = conversations.get(where.id);
+          if (!c) return null;
+          return { ...c, shipment: shipments.get(c.awb)! };
+        }),
+        update: vi.fn(
+          async ({
+            where,
+            data,
+          }: {
+            where: { id: string };
+            data: Record<string, unknown>;
+          }) => {
+            const c = conversations.get(where.id);
+            if (c) Object.assign(c, data);
+            return c;
+          },
+        ),
+      },
+      shipment: {
+        update: vi.fn(
+          async ({
+            where,
+            data,
+          }: {
+            where: { awb: string };
+            data: Record<string, unknown>;
+          }) => {
+            const s = shipments.get(where.awb);
+            if (s) Object.assign(s, data);
+            return s;
+          },
+        ),
+      },
+      optOut: {
+        findUnique: vi.fn(
+          async ({ where }: { where: { phoneHash: string } }) =>
+            optOutTable.has(where.phoneHash)
+              ? { phoneHash: where.phoneHash }
+              : null,
+        ),
+        upsert: vi.fn(
+          async ({ where }: { where: { phoneHash: string } }) => {
+            optOutTable.add(where.phoneHash);
+            return { phoneHash: where.phoneHash };
+          },
+        ),
+      },
+      message: {
+        count: vi.fn(async () => 0),
+        create: vi.fn(
+          async ({
+            data,
+          }: {
+            data: { conversationId: string; direction: string; text: string };
+          }) => {
+            messages.push(data);
+            return data;
+          },
+        ),
+        createMany: vi.fn(
+          async ({
+            data,
+          }: {
+            data: Array<{
+              conversationId: string;
+              direction: string;
+              text: string;
+            }>;
+          }) => {
+            messages.push(...data);
+            return { count: data.length };
+          },
+        ),
+      },
+      timelineEvent: {
+        create: vi.fn(async () => ({})),
+        createMany: vi.fn(async () => ({ count: 0 })),
+      },
+      outboxAction: {
+        create: vi.fn(
+          async ({ data }: { data: Record<string, unknown> }) => ({
+            id: "out_stop_1",
+            attempts: 0,
+            lastError: null,
+            ...data,
+          }),
+        ),
+        update: vi.fn(async () => ({})),
+      },
+      rateLimitBucket: {},
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () =>
+        new Response(
+          JSON.stringify({
+            awb: "AWB_A",
+            status: "NDR",
+            next_attempt: null,
+            address: { line1: "Line 1", city: "Mumbai", pincode: "400013" },
+            payment_mode: "COD",
+            payment_link: null,
+            opted_out: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+
+    try {
+      // 1. Customer sends STOP on shipment A
+      const resA = await processCustomerMessage({
+        prisma: fakePrisma as never,
+        conversationId: "conv_A",
+        text: "STOP",
+        now: TUESDAY_IST,
+      });
+      expect(resA.state).toBe("OPTED_OUT");
+      expect(resA.messages).toHaveLength(1);
+      expect(optOutTable.has(sharedHash)).toBe(true);
+
+      // 2. Customer sends a message on shipment B (same phoneHash)
+      const msgsBeforeB = messages.length;
+      const resB = await processCustomerMessage({
+        prisma: fakePrisma as never,
+        conversationId: "conv_B",
+        text: "parso subah",
+        now: TUESDAY_IST,
+      });
+      expect(resB.state).toBe("OPTED_OUT");
+      expect(resB.messages).toEqual([]);
+      expect(conversations.get("conv_B")?.state).toBe("OPTED_OUT");
+      expect(shipments.get("AWB_B")?.status).toBe("OPTED_OUT");
+      expect(messages.slice(msgsBeforeB)).toEqual([]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("40. Opening for shipment C with same opted-out phoneHash is skipped and marked OPTED_OUT", async () => {
+    const sharedHash = "shared_phone_hash_abc";
+    const cState = { state: "INIT", shipmentStatus: "NEW" };
+    const sentMessages: string[] = [];
+
+    const db: LifecycleDb = {
+      conversation: {
+        async count() {
+          return cState.state === "INIT" ? 1 : 0;
+        },
+        async findMany() {
+          return [
+            {
+              id: "conv_C",
+              awb: "AWB_C",
+              state: cState.state,
+              mode: "AGENT",
+              language: null,
+              openedAt: null,
+              reminderSentAt: null,
+              lastCustomerAt: null,
+              createdAt: TUESDAY_IST,
+              shipment: {
+                awb: "AWB_C",
+                brand: "Wakefit",
+                reasonCode: "CUSTOMER_NOT_REACHABLE",
+                city: "Mumbai",
+                phoneHash: sharedHash,
+                preferredLanguage: null,
+                status: cState.shipmentStatus,
+              },
+            },
+          ];
+        },
+        async updateMany({ data }) {
+          if (cState.state === "INIT") {
+            if (typeof data.state === "string") {
+              cState.state = data.state;
+            }
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+      shipment: {
+        async update({ data }) {
+          cState.shipmentStatus = data.status;
+        },
+      },
+      optOut: {
+        async findMany({ where }) {
+          return where.phoneHash.in.includes(sharedHash)
+            ? [{ phoneHash: sharedHash }]
+            : [];
+        },
+      },
+      timelineEvent: {
+        async findFirst() {
+          return null;
+        },
+        async create() {},
+      },
+      message: {
+        async create({ data }) {
+          sentMessages.push(data.text);
+        },
+      },
+    };
+
+    const res = await sendPendingOpenings({ db, limit: 20 });
+    expect(res.sent).toBe(0);
+    expect(res.skippedOptOut).toBe(1);
+    expect(sentMessages).toEqual([]);
+    expect(cState.state).toBe("OPTED_OUT");
+    expect(cState.shipmentStatus).toBe("OPTED_OUT");
   });
 });

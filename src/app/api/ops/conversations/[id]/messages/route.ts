@@ -34,6 +34,7 @@ export async function POST(
     where: { id },
     select: {
       id: true,
+      awb: true,
       state: true,
       mode: true,
       shipment: { select: { status: true, phoneHash: true } },
@@ -49,6 +50,18 @@ export async function POST(
       conv.shipment.phoneHash,
     )
   ) {
+    if (conv.state !== "OPTED_OUT" || conv.shipment.status !== "OPTED_OUT") {
+      await prisma.$transaction([
+        prisma.conversation.update({
+          where: { id: conv.id },
+          data: { state: "OPTED_OUT" },
+        }),
+        prisma.shipment.update({
+          where: { awb: conv.awb },
+          data: { status: "OPTED_OUT" },
+        }),
+      ]);
+    }
     return NextResponse.json(
       { error: "Customer opted out - no messages" },
       { status: 403 },
